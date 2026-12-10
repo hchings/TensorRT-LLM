@@ -30,6 +30,7 @@ the weights load).
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import replace
 from typing import Dict, Optional
@@ -52,7 +53,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window
     helix_gqa_window_plan,
     helix_gqa_window_shard_attention,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.bf16_linear import K31Linear
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.bf16_linear import (
+    K31Linear,
+    bf16_linear,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.rms_norm import K31RMSNorm
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_ring import (
     dflash2_ring_positions,
@@ -102,8 +106,9 @@ def rms_norm_rope(
     """``RoPE(RMSNorm(x) * weight)`` over the last dimension, in FP32, rounded once to ``x``'s dtype.
 
     The rotation is the half-split one of the Qwen3 backbone: lanes ``i`` and ``i + head_dim / 2`` rotate by
-    ``rotation[..., i]``. The drafter's context keys, block keys and queries all go through this function, so they
-    share one rounding.
+    ``rotation[..., i]``. The drafter's context keys go through this function; so do its block keys and queries,
+    unless the one-launch kernel takes them (:func:`fused_block_norm_rope`), which rounds once more, before the
+    rotation.
 
     Args:
         x: ``[..., head_dim]`` projections.
@@ -117,6 +122,62 @@ def rms_norm_rope(
     cos, sin = rotation.real, rotation.imag
     rotated = torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1)
     return rotated.to(x.dtype)
+
+
+def dspark_norm_rope_kernel_enabled() -> bool:
+    """Whether a target that asks for the Helix block decode's one-launch norm and RoPE gets it
+    (``TRTLLM_K31_DSPARK_HELIX_NORM_ROPE_KERNEL=0`` keeps :func:`rms_norm_rope`)."""
+    return os.environ.get("TRTLLM_K31_DSPARK_HELIX_NORM_ROPE_KERNEL", "1") != "0"
+
+
+def fused_block_norm_rope(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    q_eps: float,
+    k_norm_weight: torch.Tensor,
+    k_eps: float,
+    cos_sin: torch.Tensor,
+    row_index: torch.Tensor,
+    row_zero: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+):
+    """One layer's queries and block rows of the Helix block decode in one kernel launch.
+
+    ``qkv`` is ``[T, (num_heads + 2 * num_kv_heads) * head_dim]``, the layer's ``[q | k | v]`` projections of the
+    block's tokens; ``cos_sin`` is ``[T, head_dim]`` float32, each token's ``[cos | sin]``; ``row_index`` and
+    ``row_zero`` are ``arange(T)`` and ``T`` zeros. Returns ``(query, block_rows)``: ``[T, num_heads, head_dim]``
+    normalized, rotated queries and ``[T, 2 * num_kv_heads * head_dim]`` rows ``[K | V]`` of every KV head, K
+    normalized and rotated: what two :func:`rms_norm_rope` calls and a concatenation give.
+
+    The kernel is the family's ``k31_gqa_qk_norm_rope_append`` (the tuned TEP targets run it too), which appends K
+    and V to an HND pool ``[pages, 2, KV heads, page_size, head_dim]``: the block rows are that pool with one row
+    per page, token ``t`` at page ``t``, offset 0. It rounds the normalized vector to the activation dtype before
+    the rotation, as FlashInfer's RMSNorm then RoPE do; :func:`rms_norm_rope` rounds once, after the rotation.
+    """
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.k31_dspark_gqa_ops import (
+        k31_gqa_qk_norm_rope_append,
+    )
+
+    num_tokens = qkv.shape[0]
+    block_rows = qkv.new_empty((num_tokens, 2 * num_kv_heads * head_dim))
+    query = k31_gqa_qk_norm_rope_append(
+        qkv,
+        q_norm_weight,
+        k_norm_weight,
+        cos_sin,
+        row_index,
+        row_index,
+        row_zero,
+        block_rows.view(num_tokens, 2, num_kv_heads, 1, head_dim),
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        eps=q_eps,
+        k_eps=k_eps,
+    )
+    return query, block_rows
 
 
 def _helix_exchange_mapping(
@@ -364,6 +425,13 @@ class K31DSparkDraftModel(nn.Module):
             kernel launch (``kernels/attention/dspark_helix_window_partial``) instead of a chain of torch kernels.
             The kernel is compiled when the weights load, for the page size in that mapping's ``cp_config``
             (``tokens_per_block``); a context-only drafter, which decodes no block, ignores the option.
+        helix_fused_norm_rope: with ``helix_mapping``, each layer's query / key norm and RoPE of the block decode in
+            one kernel launch (:func:`fused_block_norm_rope`) on one stacked ``[q | k | v]`` projection, instead of
+            three projections and two :func:`rms_norm_rope` chains. Not bit for bit: the kernel rounds before the
+            rotation, and the stacked projection is a GEMM of another shape. The stacks hold K and V a second time
+            (``_build_fused_qkv_weights``); the kernel is compiled when the weights load. Query heads that are no
+            whole groups per KV head on this rank, hidden states that are not BF16 on a GPU and a context-only
+            drafter keep the PyTorch chain.
     """
 
     # The engine DFlashWorker pages the context for a drafter that asks; dflash_forward reads a paged pool only.
@@ -381,6 +449,14 @@ class K31DSparkDraftModel(nn.Module):
     _helix_one_launch = False
     _helix_one_launch_warm = None
     _helix_one_launch_reported = False
+    # The Helix block decode's query / key norm and RoPE in one kernel launch per layer (``helix_fused_norm_rope``),
+    # whether the first block decode has reported its path, every layer's stacked ``[q_proj | k_proj | v_proj]``
+    # (built on first use), and ``(arange(T), T zeros)`` per token count ``T``: the block rows' slots. A count's
+    # tensors are built outside graph capture and never replaced: a captured graph reads them.
+    _helix_fused_norm_rope = False
+    _helix_fused_norm_rope_reported = False
+    _fused_qkv_weight = None
+    _block_row_slots_by_count = None
     # No LiLiCorr head, DFlash2 convolutions or candidate selector, and no logit transform.
     _uses_lilicorr = False
     is_dflash2 = False
@@ -403,6 +479,7 @@ class K31DSparkDraftModel(nn.Module):
         helix_mapping: Optional[Mapping] = None,
         helix_exchange_mapping: Optional[Mapping] = None,
         helix_one_launch_partial: bool = False,
+        helix_fused_norm_rope: bool = False,
     ):
         super().__init__()
         cfg = draft_config.pretrained_config
@@ -432,6 +509,9 @@ class K31DSparkDraftModel(nn.Module):
                 "The DSpark drafter's one-launch window partial is the partial of its Helix exchange."
             )
         self._helix_one_launch = bool(helix_one_launch_partial) and not context_kv_only
+        self._helix_fused_norm_rope = (
+            bool(helix_fused_norm_rope) and helix_mapping is not None and not context_kv_only
+        )
         model_config = replace(draft_config, spec_config=None, lm_head_gather_output=False)
         # ModelConfig.extra_attrs is init=False, so replace() does not carry the shared custom-op registries.
         model_config.extra_attrs = draft_config.extra_attrs
@@ -483,6 +563,9 @@ class K31DSparkDraftModel(nn.Module):
         attn0 = self.model.layers[0].self_attn
         self.num_kv_heads = attn0.num_kv_heads
         self.head_dim = attn0.head_dim
+        self._helix_fused_norm_rope = (
+            self._helix_fused_norm_rope and self._fused_norm_rope_takes_heads(attn0.num_heads_tp)
+        )
         # The worker's cache contract: one [K | V] row of every KV head per token and layer.
         self._num_attn_layers = len(self.model.layers)
         self._num_heads = attn0.num_heads_tp
@@ -576,6 +659,123 @@ class K31DSparkDraftModel(nn.Module):
             )
         if self._helix_one_launch:
             self._prewarm_helix_window_kernel(device)
+        if self._helix_fused_norm_rope:
+            self._refresh_fused_qkv_weights()
+            self._prewarm_fused_norm_rope(device)
+
+    def _fused_norm_rope_takes_heads(self, num_heads: int) -> bool:
+        """Whether the one-launch norm and RoPE takes this rank's ``num_heads`` query heads: its kernel reads whole
+        groups of query heads per KV head, which an attention TP split of the query heads may not leave. The
+        drafter then keeps the PyTorch norm and RoPE, and says so."""
+        if num_heads % self.num_kv_heads == 0:
+            return True
+        logger.warning(
+            f"DSpark block decode: the one-launch norm and RoPE reads whole groups of query heads per KV head, "
+            f"not this rank's {num_heads} query heads over {self.num_kv_heads} KV heads; the drafter keeps the "
+            f"PyTorch norm and RoPE"
+        )
+        return False
+
+    def _build_fused_qkv_weights(self) -> None:
+        """Stack each layer's ``[q_proj | k_proj | v_proj]`` rows: one projection gives the row the one-launch norm
+        and RoPE reads. ``q_proj`` then reads its rows of the stack. ``k_proj`` and ``v_proj`` keep their own (the
+        context rows read them stacked over the layers, ``_build_fused_kv_buffers``), so the stacks hold K and V a
+        second time: ``2 * num_kv_heads * head_dim * hidden_size`` weights per layer. Built when the weights load,
+        with the kernel; the first block decode builds it for a drafter whose weights were set another way."""
+        if self._fused_qkv_weight is not None:
+            return
+        stacks = []
+        for layer in self.model.layers:
+            attn = layer.self_attn
+            stack = torch.cat((attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight), 0)
+            attn.q_proj.weight.data = stack[: attn.q_proj.weight.shape[0]]
+            stacks.append(stack)
+        self._fused_qkv_weight = stacks
+
+    def _refresh_fused_qkv_weights(self) -> None:
+        """The K and V rows of the stacks an earlier load built, from the weights just loaded (``q_proj`` loaded
+        into its rows of them). In place: a captured graph reads the stacks."""
+        for layer, stack in zip(self.model.layers, self._fused_qkv_weight or ()):
+            attn = layer.self_attn
+            q_rows, kv_rows = attn.q_proj.weight.shape[0], attn.k_proj.weight.shape[0]
+            stack[q_rows : q_rows + kv_rows].copy_(attn.k_proj.weight)
+            stack[q_rows + kv_rows :].copy_(attn.v_proj.weight)
+
+    def _block_row_slots(self, num_tokens: int, device: torch.device):
+        """``(arange(num_tokens), num_tokens zeros)`` int32 on ``device``: the block rows' page and offset."""
+        if self._block_row_slots_by_count is None:
+            self._block_row_slots_by_count = {}
+        slots = self._block_row_slots_by_count.get(num_tokens)
+        if slots is None:
+            slots = (
+                torch.arange(num_tokens, dtype=torch.int32, device=device),
+                torch.zeros(num_tokens, dtype=torch.int32, device=device),
+            )
+            # Slots built inside a graph capture are that graph's: nothing else may read them.
+            if device.type != "cuda" or not torch.cuda.is_current_stream_capturing():
+                self._block_row_slots_by_count[num_tokens] = slots
+        return slots
+
+    def _fused_norm_rope_runs(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the one-launch norm and RoPE takes the block's hidden states: BF16 on a GPU, where its kernel
+        (not its PyTorch reference) runs."""
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.spec import k31_dspark_gqa_ops
+
+        return (
+            k31_dspark_gqa_ops._TRITON_AVAILABLE
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+        )
+
+    def _prewarm_fused_norm_rope(self, device: torch.device) -> None:
+        """Compile the one-launch norm and RoPE of the Helix block decode at load: one launch over one block of
+        zeros, which has a step's dtypes and strides (Triton compiles by those, not by the token count)."""
+        attn = self.model.layers[0].self_attn
+        head_dim, heads, kv_heads = self.head_dim, attn.num_heads_tp, self.num_kv_heads
+        qkv = torch.zeros(
+            (self.block_size, (heads + 2 * kv_heads) * head_dim),
+            dtype=attn.q_proj.weight.dtype,
+            device=device,
+        )
+        if not self._fused_norm_rope_runs(qkv):
+            return
+        self._build_fused_qkv_weights()
+        start = time.perf_counter()
+        fused_block_norm_rope(
+            qkv,
+            attn.q_norm.weight,
+            attn.q_norm.variance_epsilon,
+            attn.k_norm.weight,
+            attn.k_norm.variance_epsilon,
+            torch.zeros((self.block_size, head_dim), dtype=torch.float32, device=device),
+            *self._block_row_slots(self.block_size, device),
+            heads,
+            kv_heads,
+            head_dim,
+        )
+        logger.info(
+            f"DSpark block decode: one-launch query / key norm and RoPE compiled at load in "
+            f"{time.perf_counter() - start:.1f} s ({heads} query heads, {kv_heads} KV heads of {head_dim})"
+        )
+
+    def _report_helix_fused_norm_rope(self, hidden_states: torch.Tensor) -> bool:
+        """Say once, at the first block decode, whether this rank's query / key norm and RoPE run in one kernel
+        launch per layer; hidden states the kernel does not take keep :func:`rms_norm_rope`. Returns whether they
+        do."""
+        self._helix_fused_norm_rope_reported = True
+        rank = self._helix_mapping.cp_rank
+        if self._fused_norm_rope_runs(hidden_states):
+            logger.info(
+                f"DSpark block decode: rank {rank}'s query / key norm and RoPE run in one kernel launch per "
+                f"layer, on one [q | k | v] projection"
+            )
+            return True
+        self._helix_fused_norm_rope = False
+        logger.warning(
+            f"DSpark block decode: the one-launch norm and RoPE does not take {hidden_states.dtype} hidden "
+            f"states on {hidden_states.device}; rank {rank} keeps the PyTorch norm and RoPE"
+        )
+        return False
 
     def _prewarm_helix_window_kernel(self, device: torch.device) -> None:
         """Compile the one-launch window partial of the Helix block decode at load, so that the first decode step
@@ -769,7 +969,8 @@ class K31DSparkDraftModel(nn.Module):
 
     def _build_fused_kv_buffers(self) -> None:
         """Stack every layer's ``[k_proj | v_proj]`` rows and K norm weights. The per-layer projections then read
-        their rows of the stack, so the weights are held once."""
+        their rows of the stack, so the weights are held once (and once more in the one-launch norm and RoPE's
+        stacks, where the drafter has them: ``_build_fused_qkv_weights``)."""
         if self._fused_kv_weight is not None:
             return
         attns = [layer.self_attn for layer in self.model.layers]
@@ -869,6 +1070,15 @@ class K31DSparkDraftModel(nn.Module):
                 helix.cp_rank,
             )
         rotation = self._rope_table(device).index_select(0, query_positions.reshape(-1).long())
+        fused_norm_rope = helix is not None and self._helix_fused_norm_rope
+        if fused_norm_rope and not self._helix_fused_norm_rope_reported:
+            fused_norm_rope = self._report_helix_fused_norm_rope(noise_embedding)
+        if fused_norm_rope:
+            if self._fused_qkv_weight is None:
+                self._build_fused_qkv_weights()
+            # Each token's [cos | sin] and the block rows' slots, which the one-launch norm and RoPE reads.
+            cos_sin = torch.cat((rotation.real, rotation.imag), dim=-1)
+            row_index, row_zero = self._block_row_slots(num_tokens, device)
         rotation = rotation[:, None]
 
         hidden_states = noise_embedding.reshape(num_tokens, hidden)
@@ -885,19 +1095,36 @@ class K31DSparkDraftModel(nn.Module):
                     hidden_states, residual, norm.weight, norm.variance_epsilon
                 )
 
-            query = rms_norm_rope(
-                attn.q_proj(h).view(num_tokens, attn.num_heads_tp, head_dim),
-                attn.q_norm.weight,
-                attn.q_norm.variance_epsilon,
-                rotation,
-            )
-            keys = rms_norm_rope(
-                attn.k_proj(h).view(num_tokens, num_kv_heads, head_dim),
-                attn.k_norm.weight,
-                attn.k_norm.variance_epsilon,
-                rotation,
-            )
-            block_rows = torch.cat((keys.reshape(num_tokens, -1), attn.v_proj(h)), dim=-1)
+            if fused_norm_rope:
+                query, block_rows = fused_block_norm_rope(
+                    bf16_linear(
+                        h, self._fused_qkv_weight[layer_idx], attn.q_proj.use_custom_cublas_mm
+                    ),
+                    attn.q_norm.weight,
+                    attn.q_norm.variance_epsilon,
+                    attn.k_norm.weight,
+                    attn.k_norm.variance_epsilon,
+                    cos_sin,
+                    row_index,
+                    row_zero,
+                    attn.num_heads_tp,
+                    num_kv_heads,
+                    head_dim,
+                )
+            else:
+                query = rms_norm_rope(
+                    attn.q_proj(h).view(num_tokens, attn.num_heads_tp, head_dim),
+                    attn.q_norm.weight,
+                    attn.q_norm.variance_epsilon,
+                    rotation,
+                )
+                keys = rms_norm_rope(
+                    attn.k_proj(h).view(num_tokens, num_kv_heads, head_dim),
+                    attn.k_norm.weight,
+                    attn.k_norm.variance_epsilon,
+                    rotation,
+                )
+                block_rows = torch.cat((keys.reshape(num_tokens, -1), attn.v_proj(h)), dim=-1)
             pool = ctx_kv_cache[layer_idx][
                 :, 0, 0
             ]  # [pages, page_size, 2 * num_kv_heads * head_dim]
@@ -967,6 +1194,8 @@ __all__ = [
     "DSparkMLP",
     "K31DSparkDraftModel",
     "dspark_head_config",
+    "dspark_norm_rope_kernel_enabled",
+    "fused_block_norm_rope",
     "rms_norm_rope",
     "split_fused_qkv",
 ]
