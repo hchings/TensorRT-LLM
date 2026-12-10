@@ -386,6 +386,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config impo
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
     K31DSparkDraftModel,
+    dspark_norm_rope_kernel_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_worker import (
     K31DSparkWorkerMixin,
@@ -5190,6 +5191,8 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             helix_exchange_mapping=self.mapping_with_cp,
             # Each rank's partial of that decode in one kernel launch.
             helix_one_launch_partial=dspark_helix_window_kernel_enabled(),
+            # Each layer's query / key norm and RoPE of that decode in one kernel launch.
+            helix_fused_norm_rope=dspark_norm_rope_kernel_enabled(),
         )
         vocab_size = text_config_of(model_config.pretrained_config).vocab_size
         if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:
