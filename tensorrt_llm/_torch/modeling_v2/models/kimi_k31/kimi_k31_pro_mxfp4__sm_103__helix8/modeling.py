@@ -146,11 +146,19 @@ serve) keeps the BF16 weight. The copy's push GEMMs and the chain's finish kerne
 mix is not the chain's own and compiles as for the BF16 chain, at the first call of each of its builds (for the
 batch sizes of a CUDA graph, in its warm-up).
 
+**Opt-in: MXFP8 MLA query projection.** `TRTLLM_K31_MLA_Q_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs the MLA
+`q_b` GEMM of generation-only steps of up to that many rows (the query chain beside the indexer) on an MXFP8 copy of
+the weight, quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection. Its outputs
+differ from the BF16 projection's. Steps with context rows, larger steps and the indexer's `wq_b` stay BF16. The
+projection's kernels for those rows compile at load; where they do not serve the weight (`TRTLLM_K31_MXFP8_LOWM=0`)
+the layer keeps no copy and its BF16 call.
+
 **Opt-in MXFP8 copies: cost.** A copy is kept beside its BF16 weight, which stays resident (prefill and the steps
 above the bound read it), so each switch adds memory on every rank. Kimi K3.1 Pro: [q | k | v | g], 45 MB per KDA
 layer (6144 x 7168 values and their scales), 3.1 GB over the 69 KDA layers; `o_proj`, 11 MB per attention layer
-(7168 x 1536), 1.1 GB over the 93 KDA and MLA layers. A step takes the copy or the BF16 weight by its row count, so
-with a switch on a request's output depends on how many rows share its step.
+(7168 x 1536), 1.1 GB over the 93 KDA and MLA layers; `q_b`, 29 MB per MLA layer (18432 x 1536), 0.7 GB over the 24
+MLA layers; about 4.9 GB with all three. A step takes the copy or the BF16 weight by its row count, so with a switch
+on a request's output depends on how many rows share its step.
 
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
 sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents, pipeline parallelism, an EP load
@@ -627,10 +635,19 @@ ENV_KDA_QKVG_MXFP8_MAX_ROWS = "TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS"
 #: which stays resident beside the copy.
 ENV_OPROJ_MXFP8_MAX_ROWS = "TRTLLM_K31_OPROJ_MXFP8_MAX_ROWS"
 
+#: Opt-in, off when unset or 0: generation-only steps of up to this many rows (at most the MXFP8 low-M GEMM's row
+#: bound) run the ``q_b`` GEMM of the query chain beside the indexer on an MXFP8 copy of ``q_b_proj``'s weight,
+#: quantized from the BF16 checkpoint weight at load (``mxfp8_quantize_weight``), through the family's MXFP8
+#: projection (``mxfp8_project``), which also rounds the input rows to MXFP8. The outputs differ from the BF16
+#: projection's. Steps with context rows and steps above the bound keep the BF16 weight, which stays resident
+#: beside the copy.
+ENV_MLA_Q_MXFP8_MAX_ROWS = "TRTLLM_K31_MLA_Q_MXFP8_MAX_ROWS"
+
 #: The largest row bound each opt-in MXFP8 switch takes: the row bound of the kernels that read its copy.
 _MXFP8_SWITCH_MAX_ROWS = {
     ENV_KDA_QKVG_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
     ENV_OPROJ_MXFP8_MAX_ROWS: MXFP8_PUSH_MAX_ROWS,
+    ENV_MLA_Q_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
 }
 
 
@@ -1591,6 +1608,11 @@ class K31MLA(nn.Module):
     _k31_helix_value = None
     #: ``(v_b_proj, a copy the kernel can read)`` where the parameter does not lie as the kernel reads it.
     _k31_helix_value_weight: Optional[tuple] = None
+    #: The opt-in MXFP8 ``q_b`` projection (ENV_MLA_Q_MXFP8_MAX_ROWS): off unless __init__ reads a bound; the copy
+    #: of ``q_b_proj``'s weight with its R128c4 scales is built by ``finalize_decode_weights``.
+    _q_b_mxfp8_max_rows: int = 0
+    _q_b_mxfp8_weight: Optional[torch.Tensor] = None
+    _q_b_mxfp8_scale: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -1833,6 +1855,8 @@ class K31MLA(nn.Module):
             self.dsa_deferred_q_b = DeferredQB(
                 _QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS, self._k31_q_b, self._k31_gen_projects_q_b
             )
+            # The opt-in MXFP8 q_b of that query chain: the bound is read once, here.
+            self._q_b_mxfp8_max_rows = _mxfp8_switch_rows(ENV_MLA_Q_MXFP8_MAX_ROWS)
         else:
             self.mqa = K31MLAAttention(
                 config.attn_backend,
@@ -2332,6 +2356,29 @@ class K31MLA(nn.Module):
             q_normed, self.q_b_proj.weight, getattr(self, "_k31_low_m_plan", None), True
         )
 
+    def _k31_gen_q_b(self, q_normed: torch.Tensor) -> torch.Tensor:
+        """The deferred ``q_b`` of a generation-only step (``_forward_generation_beside_indexer``): ``_k31_q_b``,
+        or the opt-in MXFP8 copy of the weight up to its row bound."""
+        if self._q_b_mxfp8_weight is not None and q_normed.shape[0] <= self._q_b_mxfp8_max_rows:
+            return mxfp8_project(q_normed, self._q_b_mxfp8_weight, self._q_b_mxfp8_scale)
+        return self._k31_q_b(q_normed)
+
+    def finalize_decode_weights(self) -> None:
+        """Build the derived decode weights once the checkpoint values are in place: with
+        ``ENV_MLA_Q_MXFP8_MAX_ROWS`` set, the MXFP8 copy of ``q_b_proj``'s weight, with its kernels compiled for the
+        rows up to the bound; no copy off the GPU or where those kernels do not serve the weight
+        (``_k31_mxfp8_projection_copy``). Every call builds the copy from the weight as it is then, so a second
+        weight load leaves no copy of the first. Nothing without the switch."""
+        if self._q_b_mxfp8_max_rows <= 0:
+            return
+        self._q_b_mxfp8_weight, self._q_b_mxfp8_scale = _k31_mxfp8_projection_copy(
+            self.q_b_proj.weight.data,
+            self._q_b_mxfp8_max_rows,
+            ENV_MLA_Q_MXFP8_MAX_ROWS,
+            "MLA: q_b",
+            "generation",
+        ) or (None, None)
+
     def _k31_gen_projects_q_b(self, q: torch.Tensor, attn_metadata: AttentionMetadata) -> bool:
         """Whether the generation path runs the deferred ``q_b`` itself, beside the indexer
         (``_query_chain_beside_indexer``)."""
@@ -2387,14 +2434,15 @@ class K31MLA(nn.Module):
         as on the one-stream path (``_attn_forward_gen``: the CP combine and the V projection, or the Helix value
         exchange). The two chains share no buffer (the indexer reads the index keys and writes the Top-K and its row
         lengths; the query chain reads the latent query and appends the new latents), so these are the same kernels
-        on the same inputs as the one-stream path: the same bits."""
+        on the same inputs as the one-stream path: the same bits. With ``ENV_MLA_Q_MXFP8_MAX_ROWS`` set, the chain's
+        ``q_b`` of up to that many rows reads the MXFP8 copy of its weight instead (``_k31_gen_q_b``)."""
         num_tokens = q.shape[0]
         md = attn_metadata
         rope = self._rope_generation_buffers(md, num_tokens, q.device)
 
         def query_chain():
             projected = (
-                self._k31_q_b(q) if q.shape[-1] != self.num_heads_tp * self.qk_head_dim else q
+                self._k31_gen_q_b(q) if q.shape[-1] != self.num_heads_tp * self.qk_head_dim else q
             )
             q_nope, q_pe = projected.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
