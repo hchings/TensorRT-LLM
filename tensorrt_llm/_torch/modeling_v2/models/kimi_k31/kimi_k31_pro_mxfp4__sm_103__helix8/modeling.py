@@ -208,6 +208,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_graph_ops
     forward_sparse_attn_custom_op,
     initialize_sparse_attn,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata import (
+    HelixDSAMetadataMixin,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_packed_proj import (
     PACKED_GATE_OUT,
     packed_output_gate,
@@ -7305,11 +7308,58 @@ class K31HelixDFlashWorker(K31DFlashWorker):
         )
 
 
+def dspark_host_draft_refresh_enabled() -> bool:
+    """Whether the DSpark worker's draft step refreshes only the host side of the attention metadata
+    (``TRTLLM_K31_DSPARK_HELIX_HOST_DRAFT_REFRESH=0`` keeps the engine's full refresh)."""
+    return os.environ.get("TRTLLM_K31_DSPARK_HELIX_HOST_DRAFT_REFRESH", "1") != "0"
+
+
 class K31HelixDSparkWorker(K31DSparkWorkerMixin, K31HelixDFlashWorker):
     """The DSpark worker of this target: the Helix DFlash worker with the DSpark head policies
     (``ops/spec/dspark_worker``), the ``shift_label`` slot convention and the vanilla Markov head's bias on the block
     logits. The drafter's context rows are page-sharded over the CP ranks in the KV cache manager's unified draft
-    cache (:class:`K31HelixDFlashWorker`)."""
+    cache (:class:`K31HelixDFlashWorker`).
+
+    The family drafter's block decode is its own, over those rows: it reads none of the target's attention metadata,
+    so the draft step refreshes only the host side of it (:func:`dspark_host_draft_refresh_enabled`)."""
+
+    # Whether the draft step refreshes only the host side of the attention metadata (``set_draft_model``), and
+    # whether the first draft step has said which refresh it runs.
+    _host_draft_refresh = False
+    _host_draft_refresh_reported = False
+
+    def set_draft_model(self, draft_model) -> None:
+        super().set_draft_model(draft_model)
+        self._host_draft_refresh = dspark_host_draft_refresh_enabled() and isinstance(
+            draft_model, K31DSparkDraftModel
+        )
+
+    def _update_metadata_for_draft(self, attn_metadata) -> None:
+        """Refresh the attention metadata after the draft forward's kv_lens prep (``K31DFlashWorker``'s hook, which
+        the tuned TEP and DEP targets' workers override the same way): host state only over the Helix DSA metadata,
+        whose device-side indexer, sparse-MLA and Helix ownership metadata the drafter's block decode does not read
+        and the next step's ``on_update_kv_lens`` rebuilds; all of it otherwise. Without the option this is the
+        engine's refresh and says nothing."""
+        if not self._host_draft_refresh:
+            super()._update_metadata_for_draft(attn_metadata)
+            return
+        host_only = isinstance(attn_metadata, HelixDSAMetadataMixin)
+        if not self._host_draft_refresh_reported:
+            self._host_draft_refresh_reported = True
+            if host_only:
+                logger.info(
+                    f"DSpark draft step: rank {self.mapping.rank} refreshes the host side of the attention "
+                    f"metadata only"
+                )
+            else:
+                logger.warning(
+                    f"DSpark draft step: {type(attn_metadata).__name__} is not a Helix DSA metadata; rank "
+                    f"{self.mapping.rank} refreshes all of the attention metadata"
+                )
+        if host_only:
+            attn_metadata.update_for_spec_dec(refresh_device_metadata=False)
+            return
+        super()._update_metadata_for_draft(attn_metadata)
 
 
 # ====================================================================================================================

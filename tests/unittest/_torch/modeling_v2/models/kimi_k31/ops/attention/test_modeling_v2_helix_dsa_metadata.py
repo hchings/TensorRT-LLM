@@ -351,3 +351,46 @@ def test_key_shard_leaves_other_steps_to_the_all_gather_merge(change):
     assert md._helix_key_shard_served and md.helix_key_shard_next_n == 0
     # The engine's decode branch then fills the rows; the hook touches nothing.
     assert helix._helix_key_shard_top_k(None, 8, md, None, None, None, 3, 30) is False
+
+
+@cpu_only
+def test_update_for_spec_dec_can_refresh_the_host_side_only(monkeypatch):
+    """``refresh_device_metadata=False`` runs the base's invalidations and sets the host fields, without the engine's
+    device-side rebuild (``on_update_kv_lens`` of the DSA metadata, the Helix ownership); the default is the
+    engine's refresh."""
+    calls = []
+
+    class _Engine:
+        def update_for_spec_dec(self):
+            calls.append("engine refresh")
+
+        def on_update_kv_lens(self, skip_indexer_schedule=False):
+            calls.append("device rebuild")
+
+        def _invalidate_pool_view_cache(self):
+            calls.append("pool view")
+
+    class _Metadata(helix.HelixDSAMetadataMixin, _Engine):
+        pass
+
+    monkeypatch.setattr(
+        TrtllmAttentionMetadata, "update_for_spec_dec", lambda self: calls.append("base state")
+    )
+    monkeypatch.setattr(
+        TrtllmAttentionMetadata, "on_update_kv_lens", lambda self: calls.append("base kv lens")
+    )
+    metadata = _Metadata.__new__(_Metadata)
+    metadata.max_ctx_kv_len, metadata.num_ctx_cached_tokens, metadata.max_gen_seq_len = 9, 4, 3
+
+    metadata.update_for_spec_dec()
+    assert calls == ["engine refresh"]
+    assert metadata.max_gen_seq_len == 3
+
+    calls.clear()
+    metadata.update_for_spec_dec(refresh_device_metadata=False)
+    assert calls == ["base state", "base kv lens", "pool view"]
+    assert (metadata.max_ctx_kv_len, metadata.num_ctx_cached_tokens, metadata.max_gen_seq_len) == (
+        0,
+        0,
+        1,
+    )
