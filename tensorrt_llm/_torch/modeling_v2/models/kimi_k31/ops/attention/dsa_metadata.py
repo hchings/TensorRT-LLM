@@ -1643,7 +1643,8 @@ class HelixDSAMetadataMixin:
 
     The engine methods it overrides only adapt to those methods, and are the engine's without Helix:
     ``__post_init__`` and ``update_spec_dec_param`` (init), ``prepare_for_indexer_k_cache`` and
-    ``prepare_for_skip_indexer`` (prepare input), ``token_major_gen_view`` (attention call). With or without Helix,
+    ``prepare_for_skip_indexer`` (prepare input), ``token_major_gen_view`` (attention call) and
+    ``update_for_spec_dec`` (draft step: it can leave the device-side metadata to the next step). With or without Helix,
     ``_ensure_group_remap_struct`` forms no cross-layer indexer groups for a layout without shared indexer layers
     (every K3.1 one).
     """
@@ -1961,3 +1962,22 @@ class HelixDSAMetadataMixin:
             self._group_remap_struct_kv_id = id(self.kv_cache_manager)
             return self._group_remap_struct
         return super()._ensure_group_remap_struct()
+
+    # --- draft step ---
+
+    def update_for_spec_dec(self, refresh_device_metadata: bool = True):
+        """The engine's refresh before a draft forward, or with ``refresh_device_metadata=False`` its host half only,
+        as ``K31DSAtrtllmAttentionMetadata.update_for_spec_dec``: the device-side indexer, sparse-MLA and Helix
+        ownership metadata stay as the target forward used them (the cached-state invalidations still run), for a
+        draft forward that reads none of it. The next step's ``on_update_kv_lens`` rebuilds all of it."""
+        if refresh_device_metadata:
+            super().update_for_spec_dec()
+            return
+        TrtllmAttentionMetadata.update_for_spec_dec(self)
+        # host
+        self.max_ctx_kv_len = 0
+        self.num_ctx_cached_tokens = 0
+        self.max_gen_seq_len = 1
+        # device: the base's part only
+        TrtllmAttentionMetadata.on_update_kv_lens(self)
+        self._invalidate_pool_view_cache()
