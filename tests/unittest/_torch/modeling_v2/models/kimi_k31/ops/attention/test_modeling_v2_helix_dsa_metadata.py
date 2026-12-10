@@ -5,7 +5,8 @@ Helix pieces (``helix.py``: ``K31HelixDSAMetadata``, the decode Top-K, the atten
 
 CPU: the rank-local lengths under Helix, in the indexer K-cache table and in every length-taking preparation step;
 the token-sparse view; the decode Top-K's Helix bounds and CP merge; which deployments and steps the key-sharded
-decode Top-K serves; the attention call that takes a sparse prediction made ahead of it.
+decode Top-K serves; the family calls and the decode Top-K hook on the engine indexer over FP8 and FP4 index keys;
+the attention call that takes a sparse prediction made ahead of it.
 """
 
 from types import SimpleNamespace
@@ -312,6 +313,9 @@ def test_key_shard_serves_even_generation_rows_of_its_deployment():
     # A plain decode step: one row per request, no per-token bounds.
     plain = _key_shard_decided(num_tokens=8, _helix_spec_tokens_valid=False)
     assert plain.helix_key_shard_next_n == 1
+    # FP4 index keys: the same deployments and steps.
+    fp4 = _key_shard_decided(use_fp4=True)
+    assert fp4._helix_key_shard_served and fp4.helix_key_shard_next_n == 6
 
 
 @cpu_only
@@ -323,7 +327,6 @@ def test_key_shard_serves_even_generation_rows_of_its_deployment():
         dict(tp_size=2),
         dict(enable_attention_dp=True),
         dict(cp_config={}),  # the CP exchange over NCCL, the default
-        dict(use_fp4=True),
         dict(use_cute_dsl_paged_mqa_logits=False),
         dict(_indexer_compress_ratio=4),
         dict(_tokens_per_block=32),
@@ -395,6 +398,118 @@ def test_update_for_spec_dec_can_refresh_the_host_side_only(monkeypatch):
         0,
         1,
     )
+
+
+# --- the engine indexer's family calls and decode Top-K hook, by index-key type ---
+
+
+class _EngineIndexer:
+    """The engine indexer's calls the Helix attention wraps: the projection returns the five intermediates, and the
+    prediction makes the decode Top-K hook's call on the step's generation rows as ``sparse_attn_indexer`` does
+    (a generation-only call's query rows are counted from the first generation row)."""
+
+    n_heads = 32
+
+    def __init__(self, use_fp4: bool) -> None:
+        self.use_fp4 = use_fp4
+        self.use_cute_dsl_paged_mqa_logits = True
+        self.top_k = SimpleNamespace(forward=lambda *args, **kwargs: None)
+        self.projected = []
+        self.predicted = []
+
+    def pre_indexer_proj(self, qr, hidden_states, position_ids):
+        self.projected.append(position_ids)
+        return "q", "k", "k_scale", "weights", "q_scale"
+
+    def forward_from_projected(
+        self, metadata, hidden_states, indexer_intermediates, is_generation=None
+    ):
+        self.predicted.append(list(indexer_intermediates))
+        fill = getattr(self, "_fill_decode_topk", None)
+        if fill is None:
+            return None
+        q = indexer_intermediates[0]
+        num_ctx, num_gen = metadata.num_ctx_tokens, metadata.num_tokens - metadata.num_ctx_tokens
+        if is_generation:
+            return fill(metadata, q[num_ctx:], "weights", "rows", 0, num_gen)
+        return fill(metadata, q, "weights", "rows", num_ctx, num_gen)
+
+
+@cpu_only
+def test_family_calls_over_fp8_index_keys_leave_the_query_scale_to_the_engine():
+    indexer = _EngineIndexer(use_fp4=False)
+    helix._take_family_indexer_calls(indexer)
+    assert indexer.pre_indexer_proj("qr", "hidden") == ("q", "k", "k_scale", "weights")
+    assert indexer.projected == [None]
+    indexer.forward_from_projected("metadata", "hidden", ["q", "k", "k_scale", "weights"])
+    assert indexer.predicted == [["q", "k", "k_scale", "weights", None]]
+    assert not hasattr(indexer, "run_fp4_decode_prologue")
+
+
+@cpu_only
+def test_family_calls_over_fp4_index_keys_carry_the_query_scale(monkeypatch):
+    indexer = _EngineIndexer(use_fp4=True)
+    fused = []
+
+    def run_fp4_decode_prologue(self, *args, **kwargs):
+        fused.append((self, args, kwargs))
+        return "fused"
+
+    monkeypatch.setattr(helix.K31Indexer, "run_fp4_decode_prologue", run_fp4_decode_prologue)
+    helix._take_family_indexer_calls(indexer)
+    five = ["q", "k", "k_scale", "weights", "q_scale"]
+    assert list(indexer.pre_indexer_proj("qr", "hidden")) == five
+    assert indexer.projected == [None]
+    indexer.forward_from_projected("metadata", "hidden", five)
+    assert indexer.predicted == [five]
+    # The fused prologue of the family ops finds the family indexer's one launch on the engine indexer.
+    assert indexer.run_fp4_decode_prologue("index_q", fuse_k_norm=True) == "fused"
+    assert fused == [(indexer, ("index_q",), dict(fuse_k_norm=True))]
+
+
+@cpu_only
+@pytest.mark.parametrize("is_generation", [None, True], ids=["mixed", "generation only"])
+@pytest.mark.parametrize("use_fp4, max_next_n", [(False, 8), (True, 7)], ids=["fp8", "fp4"])
+def test_decode_top_k_hook_by_index_key_type(monkeypatch, use_fp4, max_next_n, is_generation):
+    """The hook takes windows of up to 8 rows per request over FP8 index keys and 7 over FP4 ones (32 index heads
+    per row in the logits kernels' widest tiles, 256 and 224), and over FP4 index keys it gets the query scales of
+    the rows it is called with."""
+    calls = []
+
+    def key_shard_top_k(
+        indexer_, max_rows, metadata, q, weights, rows, offset, count, q_scale=None
+    ):
+        calls.append(
+            dict(
+                indexer=indexer_,
+                max_rows=max_rows,
+                q=q,
+                rows=slice(offset, offset + count),
+                q_scale=q_scale,
+            )
+        )
+        return True
+
+    monkeypatch.setattr(helix, "_helix_key_shard_top_k", key_shard_top_k)
+    monkeypatch.setattr(helix, "_fp4_max_n_tile", lambda: 224)
+    indexer = _EngineIndexer(use_fp4)
+    helix._take_family_indexer_calls(indexer)
+    helix._take_helix_decode_top_k(indexer)
+    # 3 context rows ahead of 6 generation rows.
+    md = SimpleNamespace(num_ctx_tokens=3, num_tokens=9, helix_spec_row_kv_lens=lambda n: None)
+    q, q_scale = torch.arange(9), torch.arange(9) + 100
+    intermediates = [q, "k", "k_scale", "weights"] + ([q_scale] if use_fp4 else [])
+    assert indexer.forward_from_projected(md, "hidden", intermediates, is_generation) is True
+    (call,) = calls
+    assert call["indexer"] is indexer and call["max_rows"] == max_next_n
+    assert torch.equal(call["q"][call["rows"]], q[3:])
+    if use_fp4:
+        assert torch.equal(call["q_scale"][call["rows"]], q_scale[3:])
+    else:
+        assert call["q_scale"] is None
+    # The scale is the call's: nothing of it outlives the call.
+    indexer._fill_decode_topk(md, q, "weights", "rows", 3, 6)
+    assert calls[-1]["q_scale"] is None
 
 
 # --- the attention call and a prediction made ahead of it ---

@@ -4,7 +4,7 @@
 1 x CP 8, with the routed experts split over the ranks as MoE TP8 x EP1, TP4 x EP2 or TP2 x EP4).
 
 Routing (``routing.py``, ``_SM103_HELIX8_LAYOUTS``) sends SM 10.3 Helix deployments at these layouts with an FP8 latent
-KV cache, FP8 index keys and a drafter (DFlash2 or standalone DSpark) here; every other admitted Helix deployment runs
+KV cache, FP8 or FP4 index keys and a drafter (DFlash2 or standalone DSpark) here; every other admitted Helix one runs
 the general target (``kimi_k31_pro_mxfp4__sm_10x__default``). The model puts the code of two targets together. The
 causal LM builds every layer but the MLA attention on the repurposed mapping (the CP ranks become TP ranks), which is
 the TEP8 layout of the attention-TP perf target (``kimi_k31_pro_mxfp4__sm_103__tep``): the KDA layers, the MoE, the
@@ -100,12 +100,15 @@ heads. The target's own ops live under `ops/<category>/`, their kernels under `k
 shape with a `dsa_config` and the MXFP4 checkpoint, DSA, an FP8 latent KV cache, KV cache manager V2, beam width 1, no
 KV pool rebalance, 32-, 64- or 128-token pages, the TRTLLM MoE backend, the Python NIXL transceiver for disaggregated
 serving, no block reuse under Helix), sm_103, Helix with TP 1 and CP 8 without attention DP, one of the MoE splits
-above, FP8 index keys and a drafter: DFlash2, or standalone DSpark under the general target's DSpark rules
+above, FP8 or FP4 index keys and a drafter: DFlash2, or standalone DSpark under the general target's DSpark rules
 (`_dspark_mismatch`). Construction refuses a mapping without Helix and speculative decoding other than DFlash and
 standalone DSpark, and checks the MoE backend the engine resolved.
 
 **KV dtypes.** The MLA latent cache is FP8 (per-tensor E4M3, scale 1; `kv_cache_config.dtype: fp8`); the index keys
-are FP8 with a per-128 UE8M0 scale in a V2 extra buffer; the KDA states are FP32.
+are FP8 with a per-128 UE8M0 scale, or FP4 (MXFP4, `sparse_attention_config.indexer_k_dtype: fp4`) with a per-32
+UE8M0 scale, in a V2 extra buffer; the KDA states are FP32. The key-sharded decode Top-K scores a request's verify
+rows as one tile of the paged logits: up to 8 rows over FP8 keys and 7 over FP4 keys (a wider window keeps the
+all-gather merge).
 
 **Speculative decoding: DFlash2.** One-engine DFlash with the DFlash2 MLA drafter (`DraftModel`: 5 MLA layers over the
 target's hidden states at layers 7, 23, 51, 67, 83, 91, block convolutions, a low-rank candidate selector over the
@@ -128,7 +131,7 @@ the chain of torch kernels), and the ranks' partials exchanged by head shard and
 (`ops/attention/dspark_window`). None of this target's GEMM plans serve the drafter.
 
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
-sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents and FP4 index keys, pipeline parallelism, an EP load
+sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents, pipeline parallelism, an EP load
 balancer, MoE backends other than TRTLLM, and speculative decoding other than DFlash2 and DSpark (DSpark confidence
 scheduling included)."""
 
@@ -1362,7 +1365,7 @@ class K31MLA(nn.Module):
     #: The q_b deferral the DSA split ops read (``DeferredQB``; None: Op 1 projects q).
     dsa_deferred_q_b: Optional[DeferredQB] = None
     #: A packed layer leaves its index Q / K quantization, head weights and index-key cache write to Op 2's fused
-    #: FP8 prologue (``ops/attention/dsa_graph_ops``): the engine's indexer has the interface the prologue reads,
+    #: FP8 or FP4 prologue (``ops/attention/dsa_graph_ops``): the engine's indexer has the interface it reads,
     #: and under Helix a rank that does not own the new token's page passes a negative slot, which is not written.
     dsa_fused_index_prologue = True
     #: The low-M GEMM plan of the packed hidden-state projection (``ops/attention/dsa_packed_proj``); None: cuBLAS.
