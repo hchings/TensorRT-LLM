@@ -120,12 +120,14 @@ cache, and the worker selects, samples and accepts through the family spec ops.
 `ops/spec/dspark_drafter`: Qwen3-style layers with per-head Q / K norms, RoPE and a causal sliding window, the
 `shift_label` slot convention and the vanilla Markov head; the confidence head is not built) drafts a block of
 `max_draft_len` tokens, which the target verifies as it verifies a DFlash2 block. It runs as on the general target
-under Helix, functional only: the drafter is built on the repurposed mapping, its one context row per token and
-layer (`[K | V]` of every KV head) is page-sharded over the CP ranks in the unified draft cache, and
-`K31HelixDSparkWorker` is the Helix DFlash worker above with the DSpark head policies of `ops/spec/dspark_worker`
-(the block's slot convention and the Markov bias on the block logits). The block decode is torch: the projections on
-cuBLAS, the Q / K norm and rotation in FP32, and an eager FP32 attention over each rank's pages merged over the CP
-group (`ops/attention/dspark_window`). None of this target's GEMM plans or kernels serve the drafter.
+under Helix: the drafter is built on the repurposed mapping, its one context row per token and layer (`[K | V]` of
+every KV head) is page-sharded over the CP ranks in the unified draft cache, and `K31HelixDSparkWorker` is the Helix
+DFlash worker above with the DSpark head policies of `ops/spec/dspark_worker` (the block's slot convention and the
+Markov bias on the block logits). The block decode is torch but for its attention: the projections on cuBLAS, the
+Q / K norm and rotation in FP32, each rank's FP32 attention over its pages in one Triton kernel
+(`kernels/attention/dspark_helix_window_partial`, compiled at load; `TRTLLM_K31_DSPARK_HELIX_WINDOW_KERNEL=0` keeps
+the chain of torch kernels), and the ranks' partials exchanged by head shard and merged as the MLA layers' are
+(`ops/attention/dspark_window`). None of this target's GEMM plans serve the drafter.
 
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
 sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents and FP4 index keys, pipeline parallelism, an EP load
@@ -193,6 +195,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.config import (
     dsa_model_defaults,
     text_config_of,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dspark_helix_window_partial import (
+    dspark_helix_window_kernel_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.w4a8_moe_gemm import (
     w4a8_l2_prefetch_bytes,
@@ -5180,6 +5185,8 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             # The drafter's CP group is the target's: its block decode exchanges the ranks' partials over the
             # target's transport, as the MLA layers do.
             helix_exchange_mapping=self.mapping_with_cp,
+            # Each rank's partial of that decode in one kernel launch.
+            helix_one_launch_partial=dspark_helix_window_kernel_enabled(),
         )
         vocab_size = text_config_of(model_config.pretrained_config).vocab_size
         if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:
