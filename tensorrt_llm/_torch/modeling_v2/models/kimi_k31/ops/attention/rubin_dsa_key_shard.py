@@ -4,8 +4,9 @@
 the group wait. The helix8 target and the general targets' Helix path (``helix.py``) call them.
 
 Under helix CP each rank scores only its own pages of every sequence (the paged logits entry writes
-them into ``ws.local_logits``), takes its local Top-``local_k`` (``rubin_topk_decode_cute`` into
-``ws.local_topk``), then:
+them into ``ws.local_logits``), takes its local Top-``local_k`` into ``ws.local_topk``
+(``rubin_topk_decode_cute``; where the deployment opts in, ``indexer_topk_decode_gvr`` on a small
+step with a long request, see ``helix.py``), then:
 
 * ``rubin_dsa_key_shard_pack`` pushes those candidates into every rank's receive slot;
 * ``rubin_dsa_key_shard_merge`` selects each row's global Top-K and writes this rank's share of it

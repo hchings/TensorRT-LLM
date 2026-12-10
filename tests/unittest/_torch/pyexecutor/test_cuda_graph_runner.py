@@ -1515,6 +1515,20 @@ class PackedSplitGraphKeyTestCase(unittest.TestCase):
         )
         self.assertEqual(self.decisions[-1], (1, 0, [4097]))
 
+    def test_a_helix_rank_holding_a_slice_of_the_prompt_decides_on_the_whole_sequence(self) -> None:
+        runner = self._runner()
+        # a disaggregated Helix decode rank received 2,000 of the prompt's 16,000 tokens
+        sliced = _make_request_stub(1, prompt_len=2000)
+        sliced.total_input_len_cp = 16000
+        sliced.max_beam_num_tokens = 2000 + 300  # and generated 300 tokens
+        whole = _make_request_stub(2, prompt_len=100)
+        runner.get_graph_key(self._batch(sliced, whole))
+        self.assertEqual(self.decisions[-1], (2, 0, [16300, 100]))
+        # a dummy has no more than its token list
+        sliced.is_dummy = True
+        self.assertEqual(runner._graph_variants_for_batch(self._batch(sliced)), (0,))
+        self.assertEqual(self.decisions[-1], (1, 0, [2300]))
+
     def test_a_missing_unsplit_graph_falls_back_to_the_split_graph(self) -> None:
         runner = self._runner()
         split = KeyType(batch_size=1, draft_len=0, variants=(1,))

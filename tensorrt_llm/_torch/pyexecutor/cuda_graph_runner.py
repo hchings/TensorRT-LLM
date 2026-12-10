@@ -686,6 +686,22 @@ class CUDAGraphRunner:
             total_seq_lens.append(total_seq_len)
         return total_seq_lens
 
+    @staticmethod
+    def _prompt_tokens_on_other_ranks(request: LlmRequest) -> int:
+        """Prompt tokens of ``request`` that its token list does not hold.
+
+        A disaggregated Helix decode rank receives its own slice of the
+        prompt (``merge_helix_requests``), so the request's lengths count that
+        slice plus the generated tokens, while ``total_input_len_cp`` keeps
+        the whole prompt. The decode inputs rebuild the sequence length the
+        same way (``_helix_pack_extend``). Zero for every other request, whose
+        two prompt lengths are equal. A dummy keeps the length of its token
+        list, which is all it has.
+        """
+        if request.is_dummy:
+            return 0
+        return request.total_input_len_cp - request.py_prompt_len
+
     @property
     def short_long_seq_len_threshold(self) -> Optional[int]:
         """The total sequence length splitting the short and long graph families, or None for one family.
@@ -942,7 +958,9 @@ class CUDAGraphRunner:
         behavior of that value. Otherwise a shape with one value takes it
         without measuring the step, and a shape with several asks the variant
         on the KV length each row reads (its sequence length plus the extra KV
-        of one-engine speculation).
+        of one-engine speculation). The sequence length is the whole
+        sequence's also where a Helix rank holds a slice of the prompt
+        (``_prompt_tokens_on_other_ranks``).
         """
         if not self.graph_variants:
             return ()
@@ -975,8 +993,12 @@ class CUDAGraphRunner:
                 from ..speculative import get_num_extra_kv_tokens
                 extra_kv = get_num_extra_kv_tokens(self.spec_config)
                 kv_lens = [
-                    length + extra_kv for length in self._total_seq_lens(
-                        batch, new_tensors_device, promoted_context_request_ids)
+                    length + extra_kv +
+                    self._prompt_tokens_on_other_ranks(request)
+                    for length, request in zip(
+                        self._total_seq_lens(batch, new_tensors_device,
+                                             promoted_context_request_ids),
+                        batch.generation_requests)
                 ]
             values.append(
                 int(variant.of_step(batch.batch_size, draft_len, kv_lens)))

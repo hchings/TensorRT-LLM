@@ -21,11 +21,11 @@ import functools
 import math
 import os
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Tuple
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
+from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs, GraphVariant
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
@@ -50,7 +50,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_attention import (
     _write_identity_rope_values,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer import K31Indexer
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer import (
+    K31Indexer,
+    gvr_topk_device,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_key_shard import (
     _fp4_max_n_tile,
     _fp4_paged_mqa_logits_into,
@@ -61,6 +64,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.get_paged_mqa_logits_metadata import (
     SCHEDULE_BLOCK_KV,
     get_paged_mqa_logits_metadata,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.indexer_topk_decode_gvr import (
+    indexer_topk_decode_gvr,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (
     rubin_dsa_key_shard_merge,
@@ -82,6 +88,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard 
     combine_helix_partials,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+from tensorrt_llm._torch.utils import helix_local_len
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -596,6 +603,31 @@ def _helix_one_launch_metadata_enabled() -> bool:
     return value.strip().lower() not in ("0", "false", "no", "off")
 
 
+#: Set to 1 to run the local Top-K of a small key-sharded decode Top-K step with a long request on the deterministic
+#: GVR kernel (the rule below). Off by default: every step then keeps the radix kernel, and the server pays none of
+#: the start-up cost (:func:`_helix_local_topk_graph_variant`).
+_ENV_KEY_SHARD_GVR = "TRTLLM_K31_HELIX_KEY_SHARD_GVR"
+#: The decode graph variant of a key-sharded step's local Top-K kernel: 0 the radix kernel, 1 the deterministic GVR.
+HELIX_LOCAL_TOPK_GRAPH_VARIANT = "k31_helix_local_topk"
+#: The key-sharded steps whose local Top-K runs on the deterministic GVR kernel: at most ``_KEY_SHARD_GVR_MAX_ROWS``
+#: generation rows, with a request of which a CP rank holds at least ``_KEY_SHARD_GVR_MIN_KEYS`` keys. The radix
+#: kernel's time follows the keys a row reads and the GVR's does not. GB300, each kernel alone inside a CUDA graph,
+#: the Top-512 of 131,328-column rows, microseconds (radix / GVR) at 1,000, 8,000, 16,000, 32,000, 49,000 and 131,000
+#: keys per row: 6 rows 5.0 / 9.6, 7.2 / 14.3, 8.8 / 9.0, 13.5 / 9.1, 18.5 / 9.2, 18.3 / 9.7; 12 rows 5.8 / 10.1,
+#: 8.0 / 14.7, 9.2 / 9.6, 13.5 / 9.3, 16.9 / 9.4, 24.0 / 9.9. The two kernels select the same keys of a row but for
+#: equal scores at its boundary, in another order; the push sorts a row's candidates and the merge certifies a row by
+#: its candidates' scores, so the rows a step writes are the same with either.
+_KEY_SHARD_GVR_MAX_ROWS = 12
+_KEY_SHARD_GVR_MIN_KEYS = 20_000
+
+
+@functools.lru_cache(maxsize=1)
+def _helix_key_shard_gvr_enabled() -> bool:
+    """Whether a key-sharded decode Top-K step may take its local Top-K on the deterministic GVR kernel (opt-in
+    via env)."""
+    return os.environ.get(_ENV_KEY_SHARD_GVR, "0").strip() == "1"
+
+
 def _helix_one_launch_metadata_applies(md) -> bool:
     """Whether the refresh under way takes the Helix decode metadata from one launch
     (``rubin_fused_dsa_helix_decode_metadata``), asked where the engine takes its own one launch (a generation-only
@@ -620,7 +652,9 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     engine attention backend of the Helix MLA layers reads, with Helix CP (``HelixDSAMetadataMixin``) and, by
     lifecycle point:
 
-    * init: whether the deployment's decode Top-K can be the key-sharded merge (``_helix_key_shard_served``);
+    * init: whether the deployment's decode Top-K can be the key-sharded merge (``_helix_key_shard_served``), and on
+      the metadata of a decode CUDA graph the local Top-K kernel the graph was captured with
+      (``set_decode_graph_variant``, read by :func:`_helix_local_topk_long`);
     * the engine's warm-up, before serving: ``_prewarm_helix_one_launch_metadata`` compiles the one launch below for
       the steps the deployment can hold;
     * prepare input: ``_helix_prepare_step``, the step preparation on the rank-local KV lengths, and
@@ -632,7 +666,8 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
       (``_run_fused_dsa_decode_metadata``).
 
     The engine methods it overrides only adapt to those methods, and are the engine's without Helix:
-    ``__post_init__``, ``warmup_selfsampling_topk``, ``prepare``, ``prepare_for_spec_decode`` (with
+    ``__post_init__``, ``set_decode_graph_variant`` and ``decode_graph_variant`` (the engine's for every other
+    variant), ``warmup_selfsampling_topk``, ``prepare``, ``prepare_for_spec_decode`` (with
     ``use_cute_dsl_paged_mqa_logits``), ``on_update_kv_lens`` and ``_run_fused_dsa_decode_metadata``.
     """
 
@@ -650,12 +685,30 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     _helix_one_launch_metadata_logged = False
     #: The block sizes of the one launch that the engine's warm-up compiled (``_prewarm_helix_one_launch_metadata``).
     _helix_one_launch_warm: frozenset = frozenset()
+    #: The local Top-K kernel of the decode CUDA graph this metadata serves (``HELIX_LOCAL_TOPK_GRAPH_VARIANT``), set
+    #: by the graph runner; None on a metadata that serves no such graph, whose steps decide on each call.
+    _helix_local_topk_variant = None
 
     # --- init ---
 
     def __post_init__(self):
         super().__post_init__()
         self._helix_key_shard_served = _helix_key_shard_served(self)
+
+    def set_decode_graph_variant(self, name: str, value: Optional[int]) -> None:
+        if name == HELIX_LOCAL_TOPK_GRAPH_VARIANT:
+            if value is not None and value not in (0, 1):
+                raise ValueError(
+                    f"{type(self).__name__} decode graph variant {name!r} expects 0, 1, or None, got {value!r}."
+                )
+            self._helix_local_topk_variant = value
+            return
+        super().set_decode_graph_variant(name, value)
+
+    def decode_graph_variant(self, name: str) -> Optional[int]:
+        if name == HELIX_LOCAL_TOPK_GRAPH_VARIANT:
+            return self._helix_local_topk_variant
+        return super().decode_graph_variant(name)
 
     # --- the engine's warm-up ---
 
@@ -933,10 +986,36 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
 
 class K31HelixDSABackend(DSATrtllmAttention):
     """The DSA backend class the general targets declare under Helix CP (``RuntimeHooks.attention_backend_cls``): the
-    Helix DSA metadata (:class:`K31HelixDSAMetadata`); every other member is the engine backend class's, whose instances
+    Helix DSA metadata (:class:`K31HelixDSAMetadata`) and, besides the engine's decode graph variants, the local
+    Top-K kernel of the key-sharded steps where the deployment opts in to the GVR
+    (:func:`_helix_local_topk_graph_variant`); every other member is the engine backend class's, whose instances
     the MLA layers attend through (:func:`create_helix_attention`)."""
 
     Metadata = K31HelixDSAMetadata
+
+    @classmethod
+    def decode_graph_variants(
+        cls,
+        *,
+        kv_cache_manager: Any,
+        model: torch.nn.Module,
+        mapping,
+        sm_count_fn: Callable[[], int],
+    ) -> List[GraphVariant]:
+        variants = list(
+            super().decode_graph_variants(
+                kv_cache_manager=kv_cache_manager,
+                model=model,
+                mapping=mapping,
+                sm_count_fn=sm_count_fn,
+            )
+        )
+        local_topk = _helix_local_topk_graph_variant(
+            kv_cache_manager=kv_cache_manager, mapping=mapping, allow_capture_passes=not variants
+        )
+        if local_topk is not None:
+            variants.append(local_topk)
+        return variants
 
 
 def setup_helix_mappings(model, model_config, text_config, spec_config) -> None:
@@ -1202,13 +1281,193 @@ _KEY_SHARDS: dict = {}
 
 class _HelixKeyShard:
     """The key-sharded decode Top-K of one Helix CP group: the merge workspace (``rubin_dsa_key_shard_ws``), which
-    every DSA layer's call reuses, and the step shapes every rank has pushed once (``synced``)."""
+    every DSA layer's call reuses, the step shapes every rank has pushed once (``synced``), the step sizes, in
+    generation rows, whose local Top-K the group runs on the deterministic GVR kernel for long requests
+    (``gvr_shapes``, :func:`_key_shard_gvr_shapes`: the same on every rank) and those of them this rank compiled
+    the GVR for (``gvr_rows``, :func:`_key_shard_gvr_rows`: a step of any other size launches the radix kernel)."""
 
-    __slots__ = ("ws", "synced")
+    __slots__ = ("ws", "synced", "gvr_shapes", "gvr_rows")
 
     def __init__(self, ws) -> None:
         self.ws = ws
         self.synced: set = set()
+        self.gvr_shapes: frozenset = _key_shard_gvr_shapes(ws)
+        self.gvr_rows: frozenset = _key_shard_gvr_rows(ws, self.gvr_shapes)
+
+
+def _key_shard_gvr_shapes(ws) -> frozenset:
+    """The step sizes, in generation rows, whose local Top-K may run on the deterministic GVR kernel
+    (``indexer_topk_decode_gvr``) over ``ws``'s logits rows: 1 to ``_KEY_SHARD_GVR_MAX_ROWS`` rows, as far as the
+    workspace holds them.
+
+    Empty when the switch is off (``_ENV_KEY_SHARD_GVR``, the default), on a device the GVR op is not certified on
+    (``gvr_topk_device``) or over rows too short to hold ``_KEY_SHARD_GVR_MIN_KEYS`` keys. None of this differs
+    between the ranks of a CP group (the switch, the device's architecture, the workspace's size), so every rank
+    keys the same decode graph shapes by the kernel (:func:`_helix_local_topk_graph_variant`) and the ranks'
+    capture passes pair up, whatever each rank managed to compile.
+    """
+    logits = ws.local_logits
+    if not (
+        _helix_key_shard_gvr_enabled()
+        and ws.local_width >= _KEY_SHARD_GVR_MIN_KEYS
+        and logits.is_cuda
+        and gvr_topk_device(logits.device.index)
+    ):
+        return frozenset()
+    return frozenset(range(1, min(_KEY_SHARD_GVR_MAX_ROWS, ws.rows_max) + 1))
+
+
+def _key_shard_gvr_rows(ws, sizes: frozenset) -> frozenset:
+    """The step sizes of ``sizes`` (:func:`_key_shard_gvr_shapes`) that this rank compiled the GVR for over
+    ``ws``'s logits rows.
+
+    The GVR compiles one launcher per row count of a logits layout, and only outside CUDA graph capture. The
+    workspace is built at the group's first decode step, in the engine's warm-up and ahead of every capture, so
+    compiling every size there leaves no step to compile one and every captured step finds its launcher. The rows
+    compiled are the workspace's own: a row length of ``local_k`` keys selects every key, whatever the logits hold.
+
+    A size counts once its launch has run on the device. A size whose compile or launch fails keeps the radix
+    kernel on this rank, as do the sizes after it; the failure only logs. The rank still captures the decode graphs
+    the other ranks capture and launches the radix kernel inside those of the sizes it lacks.
+    """
+    if not sizes:
+        return frozenset()
+    logits = ws.local_logits
+    row_lens = torch.full((max(sizes),), ws.local_k, dtype=torch.int32, device=logits.device)
+    warm = []
+    start = time.perf_counter()
+    try:
+        for rows in sorted(sizes):
+            indexer_topk_decode_gvr(
+                logits[:rows], row_lens[:rows], ws.local_topk[:rows], 1, ws.local_width
+            )
+            # An error of the launch surfaces here at the latest: the size counts after it.
+            torch.cuda.synchronize(logits.device)
+            warm.append(rows)
+    except (
+        Exception
+    ) as error:  # A failed compile must not stop the server: those steps keep the radix kernel.
+        logger.warning(
+            f"Helix DSA indexer: the GVR local Top-{ws.local_k} did not compile for steps of {len(warm) + 1} rows "
+            f"({error!r}); steps of that size and larger keep the radix kernel"
+        )
+    if warm:
+        logger.info(
+            f"Helix DSA indexer: local Top-{ws.local_k} on the deterministic GVR kernel for steps of 1 to "
+            f"{warm[-1]} rows with a request of {_KEY_SHARD_GVR_MIN_KEYS} or more local keys ({len(warm)} launch "
+            f"shapes compiled in {time.perf_counter() - start:.1f} s); the other steps keep the radix kernel"
+        )
+    return frozenset(warm)
+
+
+def _helix_local_topk_long(metadata) -> bool:
+    """Whether ``metadata``'s step is a long one for its local Top-K, whose kernel is then the deterministic GVR
+    (``_KEY_SHARD_GVR_MIN_KEYS``): a request of the step has that many keys on this CP rank.
+
+    A host decision of the rank for its own rows: the kernel changes only how the rank finds the local Top-K it
+    pushes. A step replayed from a decode CUDA graph is what the graph was captured as
+    (``HELIX_LOCAL_TOPK_GRAPH_VARIANT``: the graph runner keys the graphs by
+    :func:`_helix_local_topk_graph_variant` and picks each step's graph from the requests' lengths); an eager step
+    decides from its generation requests' cached lengths, which under Helix count this rank's own tokens
+    (``_helix_local_kv_lens``).
+    """
+    pinned = metadata.decode_graph_variant(HELIX_LOCAL_TOPK_GRAPH_VARIANT)
+    if pinned is not None:
+        return pinned == 1
+    if torch.cuda.is_current_stream_capturing():
+        # A graph keyed by no value replays at every length: it keeps the radix kernel.
+        return False
+    cached = metadata.kv_cache_params.num_cached_tokens_per_seq
+    longest = max(cached[metadata.num_contexts : metadata.num_seqs], default=0)
+    return longest >= _KEY_SHARD_GVR_MIN_KEYS
+
+
+def _replayable_local_topk(value: int, captured: Sequence[int]) -> int:
+    """Either kernel serves a step of any length: a step whose own value has no graph replays a captured one."""
+    if not captured or value in captured:
+        return value
+    return int(captured[0])
+
+
+def _local_topk_capture_passes(
+    warmup_lengths: Sequence[int], values: Tuple[int, ...]
+) -> List[Tuple[int, int]]:
+    """Capture passes ``(warm-up length, value)`` of a graph shape: every value at the longest warm-up length, the
+    first one (the radix kernel) at a shorter length, whose graphs serve only requests shorter than the Top-K."""
+    longest = max(warmup_lengths)
+    return [
+        (int(length), int(value))
+        for length in warmup_lengths
+        for value in (values if length == longest else values[:1])
+    ]
+
+
+def _key_shard_gvr_device() -> bool:
+    """Whether this process's device is one the deterministic GVR Top-K is taken on (``gvr_topk_device``)."""
+    return torch.cuda.is_available() and gvr_topk_device(torch.cuda.current_device())
+
+
+def _helix_local_topk_graph_variant(
+    *, kv_cache_manager: Any, mapping: Any, allow_capture_passes: bool = True
+) -> Optional[GraphVariant]:
+    """The decode ``GraphVariant`` that keys the graphs of small key-sharded steps by their local Top-K kernel
+    (``HELIX_LOCAL_TOPK_GRAPH_VARIANT``: 0 the radix kernel, 1 the deterministic GVR), or None where no step can
+    take the GVR: with the switch off (``_ENV_KEY_SHARD_GVR``, the default), without Helix CP, on a device the GVR
+    op is not certified on, or over a KV cache whose sequences hold fewer than ``_KEY_SHARD_GVR_MIN_KEYS`` keys on
+    a rank. The decode graphs are then keyed as before.
+
+    A shape has both values when the group's key-sharded workspace runs the GVR for its rows
+    (``_HelixKeyShard.gvr_shapes``; the workspace is built in the engine's warm-up, ahead of the capture), else the
+    radix kernel alone: a shape of more rows, and every shape of a deployment whose decode Top-K is not the
+    key-sharded merge, which builds no workspace. ``gvr_shapes`` is the same on every rank of the group, so the
+    ranks capture the same graphs; a rank that did not compile the GVR for a size launches the radix kernel inside
+    its graphs of value 1 (``_HelixKeyShard.gvr_rows``). The variant does not see a ragged verify bucket, whose
+    steps keep the all-gather merge: such a bucket of a small shape is captured with both values to no use.
+
+    A step of a two-valued shape is long (1) when this rank holds ``_KEY_SHARD_GVR_MIN_KEYS`` keys or more of the
+    step's longest request: ``helix_local_len`` of the request's whole sequence, which the runner gives on one
+    server and on a disaggregated decode server alike. That is the count an eager step reads
+    (:func:`_helix_local_topk_long`), up to the tokens of the step itself. The value changes only the kernel a rank
+    launches on its own rows, so ranks within a page of the bound may differ.
+
+    The start-up cost, paid only with the switch on: one more graph per two-valued shape and sampling mode, at the
+    longest warm-up length (:func:`_local_topk_capture_passes`), and the GVR's launchers of the workspace
+    (:func:`_key_shard_gvr_rows`). On the GB300 helix8 deployment measured: 4 graphs more than the 44 (2 shapes x 2
+    sampling modes) and about 21 s of compiling on each decode rank.
+    """
+    if not (
+        _helix_key_shard_gvr_enabled()
+        and mapping is not None
+        and kv_cache_manager is not None
+        and mapping.has_cp_helix()
+        and getattr(kv_cache_manager, "max_blocks_per_seq", 0) * KEY_SHARD_TOKENS_PER_BLOCK
+        >= _KEY_SHARD_GVR_MIN_KEYS
+        and _key_shard_gvr_device()
+    ):
+        return None
+    cp_size, cp_rank = mapping.cp_size, mapping.cp_rank
+    group = (cp_size, cp_rank, mapping.pp_rank)
+
+    def values(batch_size: int, draft_len: int) -> Tuple[int, ...]:
+        rows = int(batch_size) * (int(draft_len) + 1)
+        gvr = any(
+            rows in shard.gvr_shapes for key, shard in _KEY_SHARDS.items() if key[:3] == group
+        )
+        return (0, 1) if gvr else (0,)
+
+    def of_step(batch_size: int, draft_len: int, kv_lens: List[int]) -> int:
+        local_keys = helix_local_len(
+            max(kv_lens, default=0), KEY_SHARD_TOKENS_PER_BLOCK, cp_size, cp_rank
+        )
+        return int(local_keys >= _KEY_SHARD_GVR_MIN_KEYS)
+
+    return GraphVariant(
+        name=HELIX_LOCAL_TOPK_GRAPH_VARIANT,
+        values=values,
+        of_step=of_step,
+        replayable=_replayable_local_topk,
+        capture_passes=_local_topk_capture_passes if allow_capture_passes else None,
+    )
 
 
 def _helix_key_shard_served(metadata) -> bool:
@@ -1374,7 +1633,10 @@ def _helix_key_shard_top_k(
             logits,
         )
     local = ws.local_topk[:num_gen_tokens]
-    rubin_topk_decode_cute(logits, row_lens, local, ws.local_k, 1)
+    if num_gen_tokens in shard.gvr_rows and _helix_local_topk_long(metadata):
+        indexer_topk_decode_gvr(logits, row_lens, local, 1, ws.local_width)
+    else:
+        rubin_topk_decode_cute(logits, row_lens, local, ws.local_k, 1)
     rubin_dsa_key_shard_pack(local, row_lens, ws)
     shape = (num_gen, next_n, metadata.num_contexts)
     if shape not in shard.synced and not torch.cuda.is_current_stream_capturing():
