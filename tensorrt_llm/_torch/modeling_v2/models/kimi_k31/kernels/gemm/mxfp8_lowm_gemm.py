@@ -3701,6 +3701,18 @@ def run_mxfp8_lowm_gemm(
     return out
 
 
+def compile_mxfp8_lowm_gemm(m: int, n: int, k: int, *, use_pdl: Optional[bool] = None) -> None:
+    """Compile, without launching them, the kernels :func:`run_mxfp8_lowm_gemm` launches for ``m`` rows of an
+    ``[n, k]`` weight, so that the call itself compiles nothing."""
+    tactic = select_lowm_tactic(m, n, k)
+    pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
+    if isinstance(tactic, Mxfp8MidMTactic):
+        _compiled_mid_quant(k, _sf_blocks(tactic.mma_n) * tactic.m_tiles, pdl)
+        _compiled_mid_kernel(n, k, tactic, pdl, False)
+    else:
+        _compiled_low_kernel(n, k, tactic, pdl, False)
+
+
 def run_mxfp8_lowm_prequantized(
     xq: torch.Tensor,
     xs_r128: torch.Tensor,
@@ -3859,6 +3871,7 @@ __all__ = [
     "can_mxfp8_ar_push",
     "can_run_mxfp8_lowm",
     "can_run_mxfp8_preq",
+    "compile_mxfp8_lowm_gemm",
     "max_a_stages",
     "max_mid_a_stages",
     "mid_mma_n_for",

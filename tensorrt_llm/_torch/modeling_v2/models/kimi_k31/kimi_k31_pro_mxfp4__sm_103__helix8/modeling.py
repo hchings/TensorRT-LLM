@@ -132,6 +132,18 @@ Q / K norm and rotation in FP32, each rank's FP32 attention over its pages in on
 the chain of torch kernels), and the ranks' partials exchanged by head shard and merged as the MLA layers' are
 (`ops/attention/dspark_window`). None of this target's GEMM plans serve the drafter.
 
+**Opt-in: MXFP8 KDA projections.** `TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs the KDA
+[q | k | v | g] GEMM of decode and verify steps of up to that many projection rows on an MXFP8 copy of the weight,
+quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection (`ops/gemm/mxfp8_linear`).
+Its outputs differ from the BF16 projection's. Prefill, larger steps and every other attention weight stay BF16. The
+projection's kernels for those rows compile at load; where they do not serve the weight (`TRTLLM_K31_MXFP8_LOWM=0`)
+the layer keeps no copy and its BF16 calls.
+
+**Opt-in MXFP8 copies: cost.** A copy is kept beside its BF16 weight, which stays resident (prefill and the steps
+above the bound read it), so each switch adds memory on every rank. Kimi K3.1 Pro: [q | k | v | g], 45 MB per KDA
+layer (6144 x 7168 values and their scales), 3.1 GB over the 69 KDA layers. A step takes the copy or the BF16 weight
+by its row count, so with a switch on a request's output depends on how many rows share its step.
+
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
 sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents, pipeline parallelism, an EP load
 balancer, MoE backends other than TRTLLM, and speculative decoding other than DFlash2 and DSpark (DSpark confidence
@@ -296,6 +308,13 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import
     K31_LOW_M_PLAN_TEP16E2_SHARED,
     k31_low_m_plan,
     k31_low_m_shared_expert_plan,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
+    MXFP8_LOWM_MAX_M,
+    mxfp8_lowm_enabled,
+    mxfp8_prewarm_project,
+    mxfp8_project,
+    mxfp8_quantize_weight,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.dsv3_router_gemm_op import (
     dsv3_router_gemm_op,
@@ -582,6 +601,60 @@ if TYPE_CHECKING:
 #: stream beside the [q | k | v | g] GEMM.
 KDA_BFA_MULTISTREAM_MAX_ROWS = 128
 
+#: Opt-in, off when unset or 0: decode / verify steps of up to this many projection rows (at most the MXFP8 low-M
+#: GEMM's row bound) run the [q | k | v | g] GEMM on an MXFP8 copy of the fused weight, quantized from the BF16
+#: checkpoint weight at load (``mxfp8_quantize_weight``), through the family's MXFP8 projection (``mxfp8_project``),
+#: which also rounds the input rows to MXFP8. The outputs differ from the BF16 projection's. Prefill and steps above
+#: the bound keep the BF16 weight, which stays resident beside the copy.
+ENV_KDA_QKVG_MXFP8_MAX_ROWS = "TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS"
+
+#: The largest row bound each opt-in MXFP8 switch takes: the row bound of the kernels that read its copy.
+_MXFP8_SWITCH_MAX_ROWS = {
+    ENV_KDA_QKVG_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+}
+
+
+def _env_rows(name: str, lo: int, hi: int) -> int:
+    """The row bound the switch ``name`` asks for: 0 (off) when unset, empty or 0, else a row count in ``lo..hi``.
+    Any other value raises, naming the variable."""
+    raw = os.environ.get(name, "").strip()
+    if not raw or raw == "0":
+        return 0
+    try:
+        rows = int(raw)
+    except ValueError:
+        rows = lo - 1
+    if not lo <= rows <= hi:
+        raise ValueError(f"{name}={raw!r}: expected 0 (off) or a row bound in {lo}..{hi}")
+    return rows
+
+
+def _mxfp8_switch_rows(env: str) -> int:
+    """The row bound the opt-in MXFP8 switch ``env`` asks for (``_env_rows``): 0 (off), or 1 to the switch's largest
+    bound."""
+    return _env_rows(env, 1, _MXFP8_SWITCH_MAX_ROWS[env])
+
+
+def _k31_mxfp8_projection_copy(
+    weight: torch.Tensor, max_rows: int, env: str, what: str, steps: str
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """The MXFP8 copy ``(values, scales)`` of a projection ``weight`` for the family's MXFP8 projection
+    (``mxfp8_project``) at 1 to ``max_rows`` rows, with that projection's few-row kernels compiled (here, not at the
+    first step of each row count). None where the switch ``env`` is off (``max_rows`` 0), the weight is not on a GPU,
+    or the few-row kernels do not serve the weight (``TRTLLM_K31_MXFP8_LOWM=0``, where the projection would quantize
+    the rows and run the general MXFP8 GEMM, with nothing compiled at load): the layer then keeps no copy, so its
+    calls are the BF16 ones."""
+    if max_rows <= 0 or weight.device.type != "cuda" or not mxfp8_lowm_enabled():
+        return None
+    values, scale = mxfp8_quantize_weight(weight)
+    if not mxfp8_prewarm_project(values, scale, max_rows):
+        return None
+    logger.info_once(
+        f"Kimi K3.1 {what} on an MXFP8 copy at up to {max_rows} {steps} rows ({env})",
+        key=f"k31_helix8_mxfp8_{env}",
+    )
+    return values, scale
+
 
 def _weight_holder(*shape: int, dtype: torch.dtype) -> nn.Module:
     """A module holding one uninitialized ``weight`` parameter: a KDA short convolution's [D, 1, W] weight under the
@@ -706,9 +779,14 @@ class K31KDALinearAttention(nn.Module):
     its all-reduce as one push chain where it serves; the [f_a | b] GEMM on the plan where it names the row count; the
     prefill through the segment-parallel chain (``k31_kda_prefill_segments``); the DFlash2 verify through the FP32
     recurrent verify ``k31_kda_verify_rec`` (PDL launch) where it serves, with the fused [f_a | b] -> f_b gate kernel
-    for verify batches of up to ``_REC_FAB_MAX_REQUESTS`` requests."""
+    for verify batches of up to ``_REC_FAB_MAX_REQUESTS`` requests. With ``ENV_KDA_QKVG_MXFP8_MAX_ROWS`` set, the
+    decode / verify [q | k | v | g] GEMM of up to that many rows runs on an MXFP8 copy of the weight instead."""
 
     _k31_defer_oproj = False
+    # The opt-in MXFP8 [q | k | v | g] projection (ENV_KDA_QKVG_MXFP8_MAX_ROWS): off unless __init__ reads a bound.
+    _qkvg_mxfp8_max_rows: int = 0
+    _qkvg_mxfp8_weight: Optional[torch.Tensor] = None
+    _qkvg_mxfp8_scale: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -780,6 +858,11 @@ class K31KDALinearAttention(nn.Module):
         # FP32 A_log / dt_bias / o_norm weight, and the packed BF16 / per-section FP32 convolution weights.
         self._qkvg_proj_weight: Optional[torch.Tensor] = None
         self._bfa_proj_weight: Optional[torch.Tensor] = None
+        # The opt-in MXFP8 copy of the fused [q | k | v | g] weight with its R128c4 scales, built by
+        # finalize_decode_weights when the row bound (read once, here) is above 0.
+        self._qkvg_mxfp8_max_rows = _mxfp8_switch_rows(ENV_KDA_QKVG_MXFP8_MAX_ROWS)
+        self._qkvg_mxfp8_weight: Optional[torch.Tensor] = None
+        self._qkvg_mxfp8_scale: Optional[torch.Tensor] = None
         self._w_q_t = self._w_k_t = self._w_v_t = None
         self._A_log_f32 = self._dt_bias_f32 = self._onorm_w_f32 = None
         self._packed_conv_weight: Optional[torch.Tensor] = None
@@ -832,6 +915,15 @@ class K31KDALinearAttention(nn.Module):
             self._qkvg_proj_weight = self._merge_projection_weights(
                 (self.q_proj, self.k_proj, self.v_proj, self.g_proj)
             )
+            # The opt-in MXFP8 copy of the fused weight, rebuilt with it; none where the switch is off or the
+            # MXFP8 projection's few-row kernels do not serve the weight.
+            self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale = _k31_mxfp8_projection_copy(
+                self._qkvg_proj_weight,
+                self._qkvg_mxfp8_max_rows,
+                ENV_KDA_QKVG_MXFP8_MAX_ROWS,
+                "KDA: [q | k | v | g]",
+                "decode / verify",
+            ) or (None, None)
             self._bfa_proj_weight = self._merge_projection_weights(
                 (self.f_a_proj, self.b_proj), pad_rows_to=8
             )
@@ -1230,7 +1322,19 @@ class K31KDALinearAttention(nn.Module):
         return self._kda_core__project_output(core)
 
     def _decode_qkvg(self, x2d: torch.Tensor) -> torch.Tensor:
+        if self._qkvg_mxfp8_weight is not None and x2d.shape[0] <= self._qkvg_mxfp8_max_rows:
+            return mxfp8_project(x2d, self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale)
         return k31_low_m_linear(x2d, self._qkvg_proj_weight, self._k31_low_m_plan, True)
+
+    def _verify_qkvg(self, x: torch.Tensor) -> torch.Tensor:
+        """The verify's [q | k | v | g] GEMM over ``x`` [B, T, hidden]: on the layout's low-M plan, or on the opt-in
+        MXFP8 copy of the weight up to its row bound."""
+        if (
+            self._qkvg_mxfp8_weight is not None
+            and x.numel() // x.shape[-1] <= self._qkvg_mxfp8_max_rows
+        ):
+            return mxfp8_project(x, self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale)
+        return k31_planned_projection(x, self._qkvg_proj_weight, self._k31_low_m_plan, True)
 
     def _kda_core__project_gate_inputs(self, x: torch.Tensor):
         """``(beta, forget_gate)`` from the fused [f_a | b] GEMM and f_b."""
@@ -1265,7 +1369,7 @@ class K31KDALinearAttention(nn.Module):
         """The verify's [q | k | v | g] GEMM on the layout's low-M plan and the gate pair on two streams, in the order
         measured for ``num_rows`` (``_k31_verify_projection_pair``)."""
         qkvg, (beta, forget_gate) = _k31_verify_projection_pair(
-            lambda: k31_planned_projection(x, self._qkvg_proj_weight, self._k31_low_m_plan, True),
+            lambda: self._verify_qkvg(x),
             lambda: self._project_gate_inputs(x),
             self._projection_fork_event,
             self._projection_join_event,
