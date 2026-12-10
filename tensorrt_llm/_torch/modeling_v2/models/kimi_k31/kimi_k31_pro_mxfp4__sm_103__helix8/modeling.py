@@ -41,9 +41,9 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
 `kernels/<category>/`):
 * attention residuals: the family PDL mixes (`ops/norm/attn_res_rmsnorm`, `attn_res_add_rmsnorm`), the engine's
   persistent mix, the mix that takes the fused MoE tail's output from its mailbox
-  (`ops/norm/attn_res_mailbox_add_rmsnorm`), and for the KDA layers and the dense MLP the output projection with its
-  all-reduce as one push chain over the MNNVL workspace, finished in the next mix (`ops/comm/oproj_allreduce_push`,
-  `ops/norm/oproj_push_attn_res_add_rmsnorm`);
+  (`ops/norm/attn_res_mailbox_add_rmsnorm`), and for the KDA and MLA layers and the dense MLP the output projection
+  with its all-reduce as one push chain over the MNNVL workspace, finished in the next mix
+  (`ops/comm/oproj_allreduce_push`, `ops/norm/oproj_push_attn_res_add_rmsnorm`);
 * the decode and verify BF16 projections of the KDA layers, the MoE and the dense MLP on the low-M GEMM plans of the
   TEP8 layout (`ops/gemm/low_m_plans`, `low_m_linear`);
 * KDA: the gate projection of a few verify rows in one launch (`ops/ssm/kda_fab_proj`), the FP32 verify recurrence
@@ -139,10 +139,21 @@ Its outputs differ from the BF16 projection's. Prefill, larger steps and every o
 projection's kernels for those rows compile at load; where they do not serve the weight (`TRTLLM_K31_MXFP8_LOWM=0`)
 the layer keeps no copy and its BF16 calls.
 
+**Opt-in: MXFP8 attention output projections.** `TRTLLM_K31_OPROJ_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs
+the `o_proj` push chain of the KDA and MLA layers, at steps without a context request of up to that many rows that
+the MXFP8 push GEMM serves (128 at most), on an MXFP8 copy of the layer's `o_proj` weight, quantized from the BF16
+checkpoint weight at load: the push GEMM reads the copy and rounds its input rows to MXFP8, and the all-reduce and
+the residual-add mix that finish it are the BF16 chain's. Its outputs differ from the BF16 chain's. Every other
+`o_proj` call (a step with a context request: prefill and mixed steps; larger steps; calls the push chain does not
+serve) keeps the BF16 weight. The copy's push GEMMs and the chain's finish kernel compile at load; the residual-add
+mix is not the chain's own and compiles as for the BF16 chain, at the first call of each of its builds (for the
+batch sizes of a CUDA graph, in its warm-up).
+
 **Opt-in MXFP8 copies: cost.** A copy is kept beside its BF16 weight, which stays resident (prefill and the steps
 above the bound read it), so each switch adds memory on every rank. Kimi K3.1 Pro: [q | k | v | g], 45 MB per KDA
-layer (6144 x 7168 values and their scales), 3.1 GB over the 69 KDA layers. A step takes the copy or the BF16 weight
-by its row count, so with a switch on a request's output depends on how many rows share its step.
+layer (6144 x 7168 values and their scales), 3.1 GB over the 69 KDA layers; `o_proj`, 11 MB per attention layer
+(7168 x 1536), 1.1 GB over the 93 KDA and MLA layers. A step takes the copy or the BF16 weight by its row count, so
+with a switch on a request's output depends on how many rows share its step.
 
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
 sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents, pipeline parallelism, an EP load
@@ -524,7 +535,14 @@ from tensorrt_llm.quantization import QuantAlgo
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..kernels.common.bf16_embed_gather import bf16_embed_gather, can_use_bf16_embed_gather
-from ..ops.comm.oproj_allreduce_push import lamport_workspace, oproj_allreduce_push, push_serves
+from ..ops.comm.oproj_allreduce_push import (
+    MXFP8_PUSH_MAX_ROWS,
+    lamport_workspace,
+    mxfp8_push_serves_shape,
+    oproj_allreduce_push,
+    prewarm_mxfp8_push,
+    push_serves,
+)
 from ..ops.comm.seq_parallel_rows_mnnvl import MAX_RANKS as SP_MNNVL_MAX_RANKS
 from ..ops.comm.seq_parallel_rows_mnnvl import (
     reserve_sp_workspace,
@@ -608,9 +626,19 @@ KDA_BFA_MULTISTREAM_MAX_ROWS = 128
 #: the bound keep the BF16 weight, which stays resident beside the copy.
 ENV_KDA_QKVG_MXFP8_MAX_ROWS = "TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS"
 
+#: Opt-in, off when unset or 0: steps without a context request of up to this many o_proj rows (at most the MXFP8
+#: push GEMM's row bound) run the attention output projection's push chain (KDA and MLA ``o_proj`` with its
+#: all-reduce) on an MXFP8 copy of the layer's o_proj weight, quantized from the BF16 checkpoint weight at load
+#: (``mxfp8_quantize_weight``): the MXFP8 push GEMM, which also rounds the input rows to MXFP8, in place of the BF16
+#: one, with the same all-reduce finish. The outputs differ from the BF16 chain's. Every other o_proj call (a step
+#: with a context request, steps above the bound, calls the MXFP8 push chain does not serve) keeps the BF16 weight,
+#: which stays resident beside the copy.
+ENV_OPROJ_MXFP8_MAX_ROWS = "TRTLLM_K31_OPROJ_MXFP8_MAX_ROWS"
+
 #: The largest row bound each opt-in MXFP8 switch takes: the row bound of the kernels that read its copy.
 _MXFP8_SWITCH_MAX_ROWS = {
     ENV_KDA_QKVG_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_OPROJ_MXFP8_MAX_ROWS: MXFP8_PUSH_MAX_ROWS,
 }
 
 
@@ -654,6 +682,58 @@ def _k31_mxfp8_projection_copy(
         key=f"k31_helix8_mxfp8_{env}",
     )
     return values, scale
+
+
+class _K31OprojMxfp8(NamedTuple):
+    """The opt-in MXFP8 copy of an attention layer's o_proj weight (``ENV_OPROJ_MXFP8_MAX_ROWS``): its E4M3 values
+    and R128c4 scales, and the largest row count whose push chain runs on it."""
+
+    weight: torch.Tensor
+    scale: torch.Tensor
+    max_rows: int
+
+
+def _k31_oproj_mxfp8_copy(
+    weight: torch.Tensor, all_reduce: Optional[nn.Module], max_rows: int, what: str
+) -> Optional[_K31OprojMxfp8]:
+    """The MXFP8 copy of the o_proj ``weight`` whose push chain runs into ``all_reduce``, with the chain's push GEMMs
+    and finish kernel for 1 to ``max_rows`` rows compiled (here, not at the first step of each row count); None
+    where the switch is off (``max_rows`` 0) or the MXFP8 push chain does not serve the weight (no MNNVL group, no
+    push tactic for its shape, ``TRTLLM_K31_MXFP8_LOWM=0``), which is asked before the weight is quantized and
+    then keeps no copy."""
+    if (
+        max_rows <= 0
+        or all_reduce is None
+        or weight.device.type != "cuda"
+        or not mxfp8_push_serves_shape(weight.shape[0], weight.shape[1], all_reduce)
+    ):
+        return None
+    values, scale = mxfp8_quantize_weight(weight)
+    if not prewarm_mxfp8_push(values, scale, all_reduce, max_rows):
+        return None
+    logger.info_once(
+        f"Kimi K3.1 {what}: the o_proj push chain on an MXFP8 copy at up to {max_rows} rows "
+        f"({ENV_OPROJ_MXFP8_MAX_ROWS})",
+        key=f"k31_helix8_oproj_mxfp8_{what}",
+    )
+    return _K31OprojMxfp8(values, scale, max_rows)
+
+
+def _k31_oproj_mxfp8_serves(
+    copy: Optional[_K31OprojMxfp8],
+    rows: torch.Tensor,
+    all_reduce: Optional[nn.Module],
+    attn_metadata: AttentionMetadata,
+) -> bool:
+    """Whether the o_proj call of ``rows`` runs the push chain on the layer's MXFP8 ``copy``: in a step without a
+    context request (decode and verify rows only, the steps the other MXFP8 switches serve; a prefill or mixed step
+    keeps the BF16 weight for all of its rows), of up to the copy's row bound, that the push chain serves."""
+    return (
+        copy is not None
+        and attn_metadata.num_contexts == 0
+        and rows.shape[0] <= copy.max_rows
+        and push_serves(rows, copy.weight, all_reduce, copy.scale)
+    )
 
 
 def _weight_holder(*shape: int, dtype: torch.dtype) -> nn.Module:
@@ -787,6 +867,10 @@ class K31KDALinearAttention(nn.Module):
     _qkvg_mxfp8_max_rows: int = 0
     _qkvg_mxfp8_weight: Optional[torch.Tensor] = None
     _qkvg_mxfp8_scale: Optional[torch.Tensor] = None
+    # The opt-in MXFP8 copy of the o_proj weight (ENV_OPROJ_MXFP8_MAX_ROWS): None unless finalize_decode_weights
+    # builds one.
+    _oproj_mxfp8_max_rows: int = 0
+    _oproj_mxfp8: Optional[_K31OprojMxfp8] = None
 
     def __init__(
         self,
@@ -863,6 +947,10 @@ class K31KDALinearAttention(nn.Module):
         self._qkvg_mxfp8_max_rows = _mxfp8_switch_rows(ENV_KDA_QKVG_MXFP8_MAX_ROWS)
         self._qkvg_mxfp8_weight: Optional[torch.Tensor] = None
         self._qkvg_mxfp8_scale: Optional[torch.Tensor] = None
+        # The opt-in MXFP8 copy of the o_proj weight for its push chain, built by finalize_decode_weights when
+        # the row bound (read once, here) is above 0.
+        self._oproj_mxfp8_max_rows = _mxfp8_switch_rows(ENV_OPROJ_MXFP8_MAX_ROWS)
+        self._oproj_mxfp8: Optional[_K31OprojMxfp8] = None
         self._w_q_t = self._w_k_t = self._w_v_t = None
         self._A_log_f32 = self._dt_bias_f32 = self._onorm_w_f32 = None
         self._packed_conv_weight: Optional[torch.Tensor] = None
@@ -924,6 +1012,9 @@ class K31KDALinearAttention(nn.Module):
                 "KDA: [q | k | v | g]",
                 "decode / verify",
             ) or (None, None)
+            self._oproj_mxfp8 = _k31_oproj_mxfp8_copy(
+                self.o_proj.weight, self._o_allreduce, self._oproj_mxfp8_max_rows, "KDA"
+            )
             self._bfa_proj_weight = self._merge_projection_weights(
                 (self.f_a_proj, self.b_proj), pad_rows_to=8
             )
@@ -1280,7 +1371,7 @@ class K31KDALinearAttention(nn.Module):
                 # A step padded for a prefill CUDA graph but run eagerly (graph warmup, or a bucket
                 # without a capture): the core covers the live rows, the padding rows are zero.
                 core = torch.cat([core, core.new_zeros((num_padding_rows,) + core.shape[1:])])
-        return self._project_output(core)
+        return self._project_output(core, attn_metadata)
 
     def forward(
         self,
@@ -1302,11 +1393,17 @@ class K31KDALinearAttention(nn.Module):
             out = allreduce_module(out, self._o_allreduce, FUSION_NONE, None, None)
         return out
 
-    def _project_output(self, core: torch.Tensor):
+    def _project_output(self, core: torch.Tensor, attn_metadata: AttentionMetadata):
         """o_proj and the all-reduce as one push chain where it serves (MNNVL all-reduce, a K the push GEMM has
         tactics for); else o_proj on the layout's low-M plan where it plans it, then the all-reduce; else the family
-        layer's."""
+        layer's. With ``ENV_OPROJ_MXFP8_MAX_ROWS`` set, the push chain of a step without a context request
+        (``attn_metadata``) of up to that many rows runs on the MXFP8 copy of the weight."""
         x = core.reshape(-1, self.proj_size)
+        mxfp8 = self._oproj_mxfp8
+        if _k31_oproj_mxfp8_serves(mxfp8, x, self._o_allreduce, attn_metadata):
+            if self._k31_defer_oproj:
+                return _K31PendingOproj(x, mxfp8.weight, self._o_allreduce, mxfp8.scale)
+            return oproj_allreduce_push(x, mxfp8.weight, self._o_allreduce, mxfp8.scale)
         if self._o_allreduce is not None and push_serves(x, self.o_proj.weight, self._o_allreduce):
             if self._k31_defer_oproj:
                 return _K31PendingOproj(x, self.o_proj.weight, self._o_allreduce)
@@ -1484,6 +1581,9 @@ class K31MLA(nn.Module):
     #: The all-reduce o_proj pushes its partials through where the push chain serves, as a 1-tuple (so the module
     #: is not registered as a submodule); the owner (``K31MLARuntime``) sets it.
     _k31_o_allreduce: tuple = (None,)
+    #: The opt-in MXFP8 copy of the o_proj weight for its push chain (``ENV_OPROJ_MXFP8_MAX_ROWS``), or None; the
+    #: owner (``K31MLARuntime.finalize_decode_weights``) sets it.
+    _k31_oproj_mxfp8: Optional[_K31OprojMxfp8] = None
     #: Set by the decoder layer around a call whose output goes straight into its residual-add mix: a served
     #: o_proj returns a ``_K31PendingOproj`` that the mix finishes.
     _k31_defer_oproj = False
@@ -2548,8 +2648,16 @@ class K31MLA(nn.Module):
         all-reduce run as one push chain where it serves, and ``_k31_o_reduced`` tells the owner the output is
         already reduced. With ``_k31_defer_oproj`` (set by the decoder layer around a call whose output goes straight
         into its residual-add mix) a served call returns a ``_K31PendingOproj`` instead, which that mix finishes.
+        With ``_k31_oproj_mxfp8`` (the opt-in MXFP8 copy of the weight) the push chain of a step without a context
+        request, of up to the copy's row bound, runs on that copy.
         """
         (o_allreduce,) = self._k31_o_allreduce
+        mxfp8 = self._k31_oproj_mxfp8
+        if _k31_oproj_mxfp8_serves(mxfp8, attn_output, o_allreduce, attn_metadata):
+            self._k31_o_reduced = True
+            if self._k31_defer_oproj:
+                return _K31PendingOproj(attn_output, mxfp8.weight, o_allreduce, mxfp8.scale)
+            return oproj_allreduce_push(attn_output, mxfp8.weight, o_allreduce, mxfp8.scale)
         if o_allreduce is not None and push_serves(attn_output, self.o_proj.weight, o_allreduce):
             self._k31_o_reduced = True
             if self._k31_defer_oproj:
@@ -4346,6 +4454,9 @@ def resolve_attention_quant_config(
 class K31MLARuntime(nn.Module):
     """Wraps K3 MLA and applies its external TP output reduction."""
 
+    # The row bound of the opt-in MXFP8 o_proj push chain (ENV_OPROJ_MXFP8_MAX_ROWS): off unless __init__ reads one.
+    _oproj_mxfp8_max_rows: int = 0
+
     def __init__(
         self,
         cfg: "PretrainedConfig",
@@ -4413,6 +4524,16 @@ class K31MLARuntime(nn.Module):
         # o_proj pushes its partials through this all-reduce where the push chain serves (a 1-tuple: the module
         # stays registered here only).
         self.mixer._k31_o_allreduce = (self._o_allreduce,)
+        # The opt-in MXFP8 copy of o_proj's weight for its push chain: the row bound, read once, here.
+        self._oproj_mxfp8_max_rows = _mxfp8_switch_rows(ENV_OPROJ_MXFP8_MAX_ROWS)
+
+    def finalize_decode_weights(self) -> None:
+        """Build the opt-in MXFP8 copy of o_proj's weight for its push chain (``ENV_OPROJ_MXFP8_MAX_ROWS``), once
+        the checkpoint values are in."""
+        with torch.no_grad():
+            self.mixer._k31_oproj_mxfp8 = _k31_oproj_mxfp8_copy(
+                self.mixer.o_proj.weight, self._o_allreduce, self._oproj_mxfp8_max_rows, "MLA"
+            )
 
     def forward(
         self,

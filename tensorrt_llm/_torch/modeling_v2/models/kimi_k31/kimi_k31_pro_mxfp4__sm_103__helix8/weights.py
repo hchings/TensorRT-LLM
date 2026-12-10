@@ -977,6 +977,7 @@ def _finalize_weight_load(llm, num_params: int, num_moe_layers: int) -> None:
         elif getattr(layer, "self_attn", None) is not None:
             num_mla += 1
             num_packed += _pack_mla_hidden_projection(layer.self_attn.mixer)
+            layer.self_attn.finalize_decode_weights()
     logger.info(
         f"Kimi K3.1: loaded {num_params} parameters and expert slices of {num_moe_layers} layers; "
         f"packed the input projections of {num_packed} of {num_mla} MLA layers"

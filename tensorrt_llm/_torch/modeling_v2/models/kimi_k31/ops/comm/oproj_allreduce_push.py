@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Kimi K3.1 row-parallel BF16 o_proj and its TP all-reduce as one push chain over the MNNVL workspace."""
+"""Kimi K3.1 row-parallel o_proj and its TP all-reduce as one push chain over the MNNVL workspace.
+
+The weight is BF16, or MXFP8 with its scales (``weight_scale``): the MXFP8 push GEMM then also rounds the
+input rows to MXFP8, and the finish is the same.
+"""
 
 from typing import Optional, Sequence
 
@@ -32,6 +36,9 @@ _HIDDEN = 7168
 #: o_proj input features per rank at attention TP 4 / 16 / 32 (96 heads x 128 = 12288 split).
 _K_TP4, _K_TP16, _K_TP32 = 3072, 768, 384
 _NONE = int(AllReduceFusionOp.NONE)
+#: Largest row count whose push chain runs on an MXFP8 weight (the MXFP8 push GEMM's row bound); 0 without the
+#: CuTe DSL kernels.
+MXFP8_PUSH_MAX_ROWS = _mx_push_gemm.AR_PUSH_MAX_M if _mx_push_gemm is not None else 0
 
 #: One-shot transport (multicast every row into every rank) up to this many bytes of the full
 #: message (``rows * hidden * world * 2``); two-shot above. The engine's MNNVL threshold by default,
@@ -85,11 +92,80 @@ def push_serves(
     return _push_gemm.can_push(input, weight)
 
 
+def mxfp8_push_serves_shape(n: int, k: int, all_reduce: Optional[AllReduce]) -> bool:
+    """Whether the push chain can serve an MXFP8 ``[n, k]`` weight into ``all_reduce`` at some row count: an MNNVL
+    group of more than one rank, the MXFP8 few-row kernels on, and a push tactic for the shape. Needs no tensor, so
+    a caller asks before it quantizes a copy of its weight; :func:`push_serves` decides each call."""
+    group = mnnvl_group(all_reduce)
+    return (
+        _mx_push_gemm is not None
+        and group is not None
+        and group[0].tp_size > 1
+        and _mx_push_gemm.mxfp8_lowm_enabled()
+        and _mx_push_gemm.select_ar_push_tactic(1, n, k) is not None
+    )
+
+
+def prewarm_mxfp8_push(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    all_reduce: Optional[AllReduce],
+    max_rows: int,
+) -> int:
+    """Compile the kernels of the push chain's own for an MXFP8 ``weight`` at 1 to ``max_rows`` rows.
+
+    The MXFP8 push GEMMs compile on their first call per tactic and transport, the finish kernel on its first call
+    per transport. This compiles them here without launching one: the push GEMM of every distinct tactic of the
+    row range on both transports, and the finish of the transports those row counts take, in both of its forms
+    (gathering into a tensor, as this op launches it, and two-shot in place, as
+    ``k31_oproj_push_attn_res_add_rmsnorm`` launches it above its fused-finish rows). The group's workspace is
+    not touched, so the ranks need not make this call together. Returns the number of (tactic, transport) pairs
+    of the push GEMM: 0 where the push chain does not serve the weight (:func:`push_serves` is False at every row
+    count), which then compiles nothing.
+
+    Not compiled here: the attention-residual mix that ``k31_oproj_push_attn_res_add_rmsnorm`` launches after the
+    push GEMM (``kernels/norm/attn_res``). It is not this chain's kernel: its builds follow the candidate count
+    and the row class, not the weight, and they compile as for a BF16 weight, at the first call of each build
+    (for the batch sizes of a CUDA graph, in its warm-up).
+    """
+    if not weight.is_cuda or not mxfp8_push_serves_shape(
+        weight.shape[0], weight.shape[1], all_reduce
+    ):
+        return 0
+    n, k = weight.shape
+    world = mnnvl_group(all_reduce)[0].tp_size
+    probe = torch.zeros((1, k), dtype=torch.bfloat16, device=weight.device)
+    if not _mx_push_gemm.can_mxfp8_ar_push(probe, weight, weight_scale):
+        return 0
+    rows_of_tactic, transports = {}, set()
+    for rows in range(1, min(max_rows, MXFP8_PUSH_MAX_ROWS) + 1):
+        rows_of_tactic.setdefault(_mx_push_gemm.select_ar_push_tactic(rows, n, k), rows)
+        # (one_shot, cpp_one_shot) as ``OprojAllreducePush.__call__`` takes them for this row count.
+        transports.add(
+            (
+                _lam.one_shot_for(rows, n, world, DEFAULT_ONE_SHOT_MAX_BYTES),
+                _lam.one_shot_for(rows, n, world, _dist_ops._MNNVL_ONE_SHOT_THRESHOLD_BYTES),
+            )
+        )
+    use_pdl = get_env_enable_pdl()
+    for rows in rows_of_tactic.values():
+        for one_shot in (True, False):
+            _mx_push_gemm.compile_mxfp8_lowm_ar_push(rows, n, k, world, one_shot, use_pdl=use_pdl)
+    for one_shot, cpp_one_shot in sorted(transports):
+        _lam.compile_lamport_finish(world, n, one_shot, use_pdl, cpp_one_shot)
+        if not one_shot:
+            _lam.compile_lamport_finish(world, n, False, use_pdl, cpp_one_shot, gather=False)
+    return 2 * len(rows_of_tactic)
+
+
 class OprojAllreducePush(OpWrapper):
     """`all_reduce(input @ weight^T)`: the row-parallel o_proj and the TP sum of its partials.
 
     `input` [M, K] and `weight` [N, K] are contiguous bf16 (K = this rank's slice of the heads),
-    `all_reduce` the engine `AllReduce` module the target built for the attention TP group. Where the
+    `all_reduce` the engine `AllReduce` module the target built for the attention TP group. With
+    `weight_scale` (flat R128c4 scales) `weight` is MXFP8 instead (E4M3 [N, K]): the MXFP8 push GEMM,
+    which also rounds `input` to MXFP8, takes the place of the BF16 one, and where the chain does not
+    serve the call the family's MXFP8 projection and the engine all-reduce run. Where the
     group runs MNNVL and the push GEMM has a tactic for (M, N, K), two kernels run: a tcgen05 low-M
     GEMM whose epilogue stores its bf16 rows straight into the Lamport slots of the MNNVL workspace
     (one-shot: multicast to every rank; two-shot: to the row's owner), then the Lamport finish
@@ -176,7 +252,11 @@ class OprojAllreducePush(OpWrapper):
 
     Tactics (push GEMM) exist for (N, K) = (7168, 1536) up to 72 rows,
     (7168, 768) and (7168, 384) up to 192 rows; other shapes and row counts
-    fall back. At K = 384 (attention TP32) above 48 rows the push chain is
+    fall back. On an MXFP8 weight the tactics are the MXFP8 push GEMM's
+    (`mxfp8_lowm_gemm.select_ar_push_tactic`: the same three shapes, up to
+    `MXFP8_PUSH_MAX_ROWS` rows), and of the numerics above only the all-reduce
+    half holds: the GEMM half reads an MXFP8 weight and rounds the input rows
+    to MXFP8. At K = 384 (attention TP32) above 48 rows the push chain is
     bitwise to the current path by construction of its tiles: cuBLAS runs
     these shapes as one whole-K kernel (no K split) and every single-pass
     tile accumulates K in the same order, and the finish sums the 32 ranks in

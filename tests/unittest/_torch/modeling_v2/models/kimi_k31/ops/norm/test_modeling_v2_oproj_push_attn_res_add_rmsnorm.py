@@ -150,3 +150,74 @@ def _rank_new_snapshot(seed: int) -> dict:
 def test_new_snapshot_keeps_the_reduced_projection(mpi_pool_executor) -> None:
     for result in run_per_rank(mpi_pool_executor, _rank_new_snapshot, 17818, world=WORLD):
         assert result["matched"], result
+
+
+# The entry on an MXFP8 o_proj weight (the copy a target quantizes from its BF16 weight): K of the attention TP 8
+# shard, on each of the entry's paths at four ranks (the finishing mix, the in-place finish above 95 rows, and past
+# the MXFP8 push GEMM's 128 rows the MXFP8 projection with the engine all-reduce).
+_MXFP8_SPECS = (
+    ("tp8_m1_mxfp8", dict(rows=1, k=1536, candidates=3)),
+    ("tp8_m8_mxfp8", dict(rows=8, k=1536, candidates=5)),
+    ("tp8_m24_mxfp8", dict(rows=24, k=1536, candidates=9)),
+    ("tp8_m64_mxfp8", dict(rows=64, k=1536, candidates=5)),
+    ("tp8_m96_mxfp8", dict(rows=96, k=1536, candidates=5)),
+    ("tp8_m128_mxfp8", dict(rows=128, k=1536, candidates=5)),
+    ("tp8_m129_mxfp8_fallback", dict(rows=129, k=1536, candidates=5)),
+)
+
+
+def _rank_mxfp8_cell(spec: dict, seed: int) -> dict:
+    import tensorrt_llm
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm import lamport_ar
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.norm.attn_res import (  # noqa: E501
+        k31_attn_res_add_rmsnorm,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.oproj_allreduce_push import (  # noqa: E501
+        MXFP8_PUSH_MAX_ROWS,
+        oproj_allreduce_push,
+        prewarm_mxfp8_push,
+        push_serves,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
+        mxfp8_quantize_weight,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm import _attn_res_common as _c
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    _, ar = tray_allreduce(rank, WORLD)
+    inputs, weights, prefix, block, mix = _inputs(spec, seed)
+    w8, scale = mxfp8_quantize_weight(weights[rank])
+    # What a target does when it builds the copy; the finish kernel of every path below is compiled by it.
+    prewarm_mxfp8_push(w8, scale, ar, MXFP8_PUSH_MAX_ROWS)
+    finishes = lamport_ar._compiled_finish.cache_info().currsize
+    args = (inputs[rank], w8, ar, prefix, block, *mix, EPS, EPS)
+    with torch.inference_mode():
+        op.is_valid(*args, weight_scale=scale)
+        oproj_allreduce_push(inputs[rank], w8, ar, scale)  # grow the workspace eagerly
+        updated, out = op(*args, weight_scale=scale)
+        two_kernel = oproj_allreduce_push(inputs[rank], w8, ar, scale)
+        _, want_o = k31_attn_res_add_rmsnorm(prefix, two_kernel, block, *mix, EPS, EPS)
+        ref_o = _c.reference(updated, block, *mix, EPS, EPS)
+        return dict(
+            rank=rank,
+            served=push_serves(inputs[rank], w8, ar, scale),
+            finish_at_load=lamport_ar._compiled_finish.cache_info().currsize == finishes,
+            updated_bitwise=bool(
+                torch.equal(updated.view(torch.int16), (prefix + two_kernel).view(torch.int16))
+            ),
+            out_bitwise=bool(torch.equal(out.view(torch.int16), want_o.view(torch.int16))),
+            out_vs_ref=_one_step(out, ref_o, mix[2]),
+        )
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+@pytest.mark.parametrize("name,spec", _MXFP8_SPECS, ids=[s[0] for s in _MXFP8_SPECS])
+def test_mxfp8_weight_cells(name, spec, mpi_pool_executor) -> None:
+    seed = zlib.crc32(name.encode()) % 2**31
+    for r in run_per_rank(mpi_pool_executor, _rank_mxfp8_cell, spec, seed, world=WORLD):
+        assert r["served"] == (spec["rows"] <= 128), r
+        assert r["finish_at_load"], r
+        # As on a BF16 weight: the residual and the output of the two-kernel chain on the same weight, bit for bit.
+        assert r["updated_bitwise"] and r["out_bitwise"] and r["out_vs_ref"], r
