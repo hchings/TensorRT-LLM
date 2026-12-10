@@ -19,6 +19,8 @@ from __future__ import annotations
 import copy
 import functools
 import math
+import os
+import time
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -32,6 +34,9 @@ from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import HelixAllToAllNative, alltoall_helix
 from tensorrt_llm._torch.distributed.ops import cp_allgather
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_kernels import (
+    prewarm_fused_dsa_helix_decode_metadata,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_key_shard import (
     KEY_SHARD_TOKENS_PER_BLOCK,
 )
@@ -57,6 +62,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key
     rubin_dsa_key_shard_pack,
     rubin_dsa_key_shard_sync,
     rubin_dsa_key_shard_ws,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_fused_dsa_helix_decode_metadata import (
+    rubin_fused_dsa_helix_decode_metadata,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_merge_helix_topk import (
     rubin_merge_helix_topk,
@@ -572,6 +580,35 @@ class HelixDraftAttention(OpWrapper):
 helix_target_combine = HelixTargetCombine()
 helix_draft_attention = HelixDraftAttention()
 
+#: Set to 0 to keep a Helix verify step's decode metadata on the engine's launch and the eager ownership pass.
+_ENV_ONE_LAUNCH_METADATA = "TRTLLM_K31_HELIX_ONE_LAUNCH_METADATA"
+
+
+@functools.lru_cache(maxsize=1)
+def _helix_one_launch_metadata_enabled() -> bool:
+    """Whether a Helix verify step may take its decode metadata from one launch (opt-out via env)."""
+    value = os.environ.get(_ENV_ONE_LAUNCH_METADATA, "1")
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _helix_one_launch_metadata_applies(md) -> bool:
+    """Whether the refresh under way takes the Helix decode metadata from one launch
+    (``rubin_fused_dsa_helix_decode_metadata``), asked where the engine takes its own one launch (a generation-only
+    step on a cache manager): a verify step of uniform groups on per-token rows, whose indexer schedule the refresh
+    rebuilds. The other steps keep the engine's launch and the eager ownership pass."""
+    return (
+        _helix_one_launch_metadata_enabled()
+        and md.enable_helix
+        and md._helix_spec_tokens_valid
+        and md.use_expanded_buffers_for_mtp
+        and not md.indexer_schedule_stale
+        and md.num_ctx_tokens == 0
+        and md.num_tokens == md.num_generations * md.gen_token_stride
+        and not md.enable_ragged_verification
+        and not md.is_ragged_verify
+        and md._indexer_compress_ratio <= 1
+    )
+
 
 class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     """The DSA metadata of the general target under Helix CP: the engine's (``DSAtrtllmAttentionMetadata``), which the
@@ -579,15 +616,19 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     lifecycle point:
 
     * init: whether the deployment's decode Top-K can be the key-sharded merge (``_helix_key_shard_served``);
+    * the engine's warm-up, before serving: ``_prewarm_helix_one_launch_metadata`` compiles the one launch below for
+      the steps the deployment can hold;
     * prepare input: ``_helix_prepare_step``, the step preparation on the rank-local KV lengths, and
       ``_helix_plan_verify_rows``, a verify step's per-token rows;
     * every KV-length refresh (after the input preparation's corrections and before each draft step):
       ``_apply_helix_gen_ownership``, the generation rows' indexer-K slots on the owning rank only, and
-      ``helix_key_shard_next_n``, which merge the step's decode Top-K takes (``_helix_key_shard_next_n``).
+      ``helix_key_shard_next_n``, which merge the step's decode Top-K takes (``_helix_key_shard_next_n``). A verify
+      step of uniform groups takes the engine's decode metadata and that ownership from one launch
+      (``_run_fused_dsa_decode_metadata``).
 
     The engine methods it overrides only adapt to those methods, and are the engine's without Helix:
-    ``__post_init__``, ``prepare``, ``prepare_for_spec_decode`` (with ``use_cute_dsl_paged_mqa_logits``) and
-    ``on_update_kv_lens``.
+    ``__post_init__``, ``warmup_selfsampling_topk``, ``prepare``, ``prepare_for_spec_decode`` (with
+    ``use_cute_dsl_paged_mqa_logits``), ``on_update_kv_lens`` and ``_run_fused_dsa_decode_metadata``.
     """
 
     #: Set while ``prepare_for_spec_decode`` plans a Helix verify step, whose rows the CuTe DSL paged logits cannot
@@ -598,12 +639,89 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     #: The rows per request of the step under way where the key-sharded merge serves its decode Top-K, else 0 (the
     #: all-gather merge): set on every KV-length refresh.
     helix_key_shard_next_n = 0
+    #: Whether the KV-length refresh under way took the decode metadata and the Helix ownership from one launch.
+    _helix_one_launch_metadata = False
+    #: Whether this object has logged its first one-launch refresh.
+    _helix_one_launch_metadata_logged = False
+    #: The block sizes of the one launch that the engine's warm-up compiled (``_prewarm_helix_one_launch_metadata``).
+    _helix_one_launch_warm: frozenset = frozenset()
 
     # --- init ---
 
     def __post_init__(self):
         super().__post_init__()
         self._helix_key_shard_served = _helix_key_shard_served(self)
+
+    # --- the engine's warm-up ---
+
+    def warmup_selfsampling_topk(
+        self, next_n: int, batch_sizes: Optional[List[int]] = None
+    ) -> None:
+        """The engine's metadata warm-up before serving, called with the tokens per request of a verify step and
+        the CUDA-graph batch sizes: the engine's own, then the one launch of a Helix verify step's decode
+        metadata."""
+        super().warmup_selfsampling_topk(next_n, batch_sizes=batch_sizes)
+        self._prewarm_helix_one_launch_metadata(next_n, batch_sizes)
+
+    def _prewarm_helix_one_launch_metadata(
+        self, next_n: int, batch_sizes: Optional[List[int]] = None
+    ) -> None:
+        """Compile the one launch of a Helix verify step's decode metadata (``_run_fused_dsa_decode_metadata``)
+        before serving. Triton compiles its kernel by the block sizes of a step, which follow the number of
+        requests: a warm-up forward compiles those of the steps it runs, and a step of another size would compile
+        them at its first refresh, inside the serving loop. One launch per block-size triple covers every step of 1
+        to ``max_num_sequences`` requests and of the CUDA-graph batch sizes, at ``next_n`` tokens per request, on
+        scratch tensors as wide as this object's block table and 2D lengths. A warm-up that fails only logs."""
+        if not (
+            _helix_one_launch_metadata_enabled()
+            and self.enable_helix
+            and self.kv_cache_manager is not None
+            and next_n > 1
+            and not self.enable_ragged_verification
+            and self._indexer_compress_ratio <= 1
+        ):
+            return
+        block_offsets = getattr(self, "indexer_k_cache_block_offsets", None)
+        kv_lens_2d = getattr(self, "kv_lens_cuda_2d", None)
+        if block_offsets is None or kv_lens_2d is None:
+            logger.info(
+                "Helix one-launch decode metadata: the kernel compiles at the first verify step of each size (no "
+                "step buffers to size it by at warm-up)"
+            )
+            return
+        sizes = set(range(1, int(self.max_num_sequences or 1) + 1))
+        sizes.update(int(size) for size in batch_sizes or ())
+        index_head_dim = self.kv_cache_manager.index_head_dim
+        use_fp4 = getattr(self.kv_cache_manager, "use_fp4", False)
+        start = time.perf_counter()
+        try:
+            warm = prewarm_fused_dsa_helix_decode_metadata(
+                block_offsets.device,
+                sizes,
+                int(next_n),
+                max_blocks=block_offsets.shape[1],
+                kv_lens_2d_width=kv_lens_2d.shape[1],
+                tokens_per_block=self._tokens_per_block,
+                index_head_dim=index_head_dim,
+                quant_block_size=self.indexer_quant_block_size,
+                data_bytes_per_token=index_head_dim // 2 if use_fp4 else index_head_dim,
+            )
+        except (
+            Exception
+        ) as error:  # A failed warm-up must not stop the server: the first steps compile instead.
+            logger.warning(
+                f"Helix one-launch decode metadata: the warm-up failed ({error!r}); the kernel compiles at the "
+                "first verify step of each size"
+            )
+            return
+        if not warm:
+            return
+        self._helix_one_launch_warm = frozenset(warm)
+        logger.info(
+            f"Helix one-launch decode metadata: {len(warm)} kernel variants compiled before serving in "
+            f"{time.perf_counter() - start:.1f} s (rank {self.mapping.cp_rank}: steps of 1 to {max(sizes)} "
+            f"requests, {int(next_n)} tokens each)"
+        )
 
     # --- prepare input ---
 
@@ -704,10 +822,51 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     # --- every KV-length refresh ---
 
     def on_update_kv_lens(self, skip_indexer_schedule: bool = False) -> None:
+        self._helix_one_launch_metadata = False
         super().on_update_kv_lens(skip_indexer_schedule=skip_indexer_schedule)
         if self.enable_helix and self.kv_cache_manager is not None and self.num_generations > 0:
             self._apply_helix_gen_ownership()
         self.helix_key_shard_next_n = _helix_key_shard_next_n(self)
+
+    def _run_fused_dsa_decode_metadata(self):
+        """The engine's one launch of a generation step's decode metadata. On a Helix verify step
+        (``_helix_one_launch_metadata_applies``) the family's launch instead, which writes the same request indices
+        and index pointers and, where the engine's launch writes generic values that the ownership pass replaces, the
+        ownership pass's values: this rank's indexer-K slots (-1 for another rank's tokens) and the per-token
+        bounds."""
+        if not _helix_one_launch_metadata_applies(self):
+            super()._run_fused_dsa_decode_metadata()
+            return
+        num_seqs = self.num_seqs
+        if not self._helix_one_launch_metadata_logged:
+            logger.info(
+                "Helix one-launch decode metadata armed "
+                f"(num_seqs={num_seqs}, num_tokens={self.num_tokens})."
+            )
+            self._helix_one_launch_metadata_logged = True
+        index_head_dim = self.kv_cache_manager.index_head_dim
+        use_fp4 = getattr(self.kv_cache_manager, "use_fp4", False)
+        rubin_fused_dsa_helix_decode_metadata(
+            self.seq_lens_cuda[:num_seqs],
+            self.kv_lens_cuda[:num_seqs],
+            self.indexer_k_cache_block_offsets,
+            self.helix_local_slots,
+            self.helix_kv_bounds,
+            self.req_idx_per_token,
+            self.slot_mapping_fp8,
+            self.slot_mapping_scale,
+            self.gen_kv_indptr,
+            self.gen_cached_token_indptr,
+            self.kv_lens_cuda_2d,
+            self.kv_lens_expanded_cuda,
+            num_tokens=self.num_tokens,
+            width=min(self.gen_token_stride, self.kv_lens_cuda_2d.shape[1]),
+            tokens_per_block=self._tokens_per_block,
+            index_head_dim=index_head_dim,
+            quant_block_size=self.indexer_quant_block_size,
+            data_bytes_per_token=index_head_dim // 2 if use_fp4 else index_head_dim,
+        )
+        self._helix_one_launch_metadata = True
 
     def _apply_helix_gen_ownership(self) -> None:
         """Give generation rows this CP rank's indexer-K slot, or -1 (skipped) for tokens another rank owns; verify
@@ -716,6 +875,15 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
         num_ctx_tokens = self.num_ctx_tokens
         num_gen_tokens = self.num_tokens - num_ctx_tokens
         if num_gen_tokens <= 0:
+            return
+        if self._helix_one_launch_metadata:
+            # The one launch wrote the slots and the bounds; the per-token schedule follows the bounds.
+            get_paged_mqa_logits_metadata(
+                self.kv_lens_expanded_cuda[:num_gen_tokens].view(-1, 1),
+                SCHEDULE_BLOCK_KV,
+                self.num_sms,
+                self.scheduler_metadata_buffer_expanded,
+            )
             return
         if self._helix_spec_tokens_valid:
             local = self.helix_local_slots[:num_gen_tokens].to(torch.int64)

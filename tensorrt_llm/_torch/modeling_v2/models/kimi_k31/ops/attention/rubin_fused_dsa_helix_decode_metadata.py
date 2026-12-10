@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.attention.rubin_dsa_kernels import fused_dsa_helix_decode_metadata
 
@@ -37,7 +37,7 @@ class RubinFusedDsaHelixDecodeMetadata(OpWrapper):
     broadcast; ``kv_lens_expanded[:T]``: ``max(helix_kv_bounds, 1)``. Returns None.
     """
 
-    # No architecture listed until a GPU run drives the cells on sm_107.
+    ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="M: DFlash2 k5 verify at batch 16 (6 tokens each)", spec=_spec(16, 6, (64, 131072))
@@ -47,8 +47,12 @@ class RubinFusedDsaHelixDecodeMetadata(OpWrapper):
         Cell(why="plain decode under Helix (one token each)", spec=_spec(64, 1, (1, 200000))),
     )
     note = """
+    ARCHS lists what was driven: sm_103 (GB300). No GPU run has driven the cells on sm_107 yet.
+
     helix8's DSA metadata calls this from on_update_kv_lens on a generation step with uniform
     verify blocks and Helix bounds; the decode schedules follow through get_paged_mqa_logits_metadata.
+    The general target's Helix metadata (K31HelixDSAMetadata) calls it on the same steps, in place
+    of the engine's one launch, with the index keys' bytes per token (FP8 or FP4).
     Integer arithmetic only, so the outputs are bitwise those of the eager chain.
     """
 
