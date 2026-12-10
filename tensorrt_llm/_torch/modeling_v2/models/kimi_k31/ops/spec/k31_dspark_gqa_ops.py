@@ -211,11 +211,12 @@ def k31_dspark_linear_ar_add_rmsnorm(
         all_reduce: Optional engine ``AllReduce`` module for the drafter's TP group.
         bias: Optional ``[N]`` projection bias (applied once across ranks).
         group_output: Allow 128-column groups for the DEP28 k5 output projections.
-        push_allreduce: Optional target-provided push GEMM + Lamport finish callable
+        push_allreduce: Optional push GEMM + Lamport finish callable of the caller
             (``oproj_allreduce_push``).
-        push_serves: Optional target-provided predicate matching ``push_allreduce``.
-        push_add_rmsnorm: Optional target-provided 2-kernel push GEMM + fused Lamport finish /
-            residual add / RMSNorm callable.
+        push_serves: Optional predicate of the caller matching ``push_allreduce``.
+        push_add_rmsnorm: Optional 2-kernel push GEMM + fused Lamport finish / residual add /
+            RMSNorm callable of the caller: the family's
+            ``ops/spec/dspark_push_add_rmsnorm.k31_dspark_push_add_rmsnorm``, or a target's own.
         push_add_rmsnorm_serves: Optional predicate matching ``push_add_rmsnorm``.
         push_max_m: Maximum token count routed to the push path (default ``192``).
     Returns:

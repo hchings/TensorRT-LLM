@@ -25,7 +25,10 @@ those heads before ``o_proj``, which is row-parallel over the TP x CP group. A t
 Helix CP mapping (``helix_exchange_mapping``) has the ranks exchange those head shards and merge them in one kernel
 instead (``ops/attention/dspark_window.helix_gqa_window_shard_attention``), and may have each rank attend over its pages in
 one kernel launch (``helix_one_launch_partial``: ``kernels/attention/dspark_helix_window_partial``, compiled when
-the weights load).
+the weights load). A target may also have the row-parallel projections (``o_proj``, the MLP down projection, and
+``fc`` split over the group) run with their all-reduce and the norm after it in two kernel launches each
+(``tp_fusions``: ``ops/spec/dspark_push_add_rmsnorm``, compiled when the weights load, which also decides the row
+counts that are fused).
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window
     helix_gqa_window_plan,
     helix_gqa_window_shard_attention,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.allreduce_module import mnnvl_group
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.bf16_linear import (
     K31Linear,
     bf16_linear,
@@ -81,6 +85,19 @@ _CONTEXT_SLAB = 8192
 #: Checkpoint tensors the drafter does not load: the confidence head (not built) and the embedding and LM head it
 #: takes from the target (the embedding's mask-token row aside).
 _UNUSED_WEIGHT_PREFIXES = ("confidence_head.", "confidence_proj.", "lm_head.", "embed_tokens.")
+#: The row counts of a projection that no fused form serves.
+_NO_ROWS = frozenset()
+
+
+def _row_spans(rows) -> str:
+    """A set of row counts for a log line: ``1 to 80``, ``1 to 15, 32 to 80``; ``no`` for none."""
+    spans = []
+    for row in sorted(rows):
+        if spans and spans[-1][1] == row - 1:
+            spans[-1][1] = row
+        else:
+            spans.append([row, row])
+    return ", ".join(str(a) if a == b else f"{a} to {b}" for a, b in spans) or "no"
 
 
 def dspark_head_config(pretrained_config, key: str):
@@ -128,6 +145,12 @@ def dspark_norm_rope_kernel_enabled() -> bool:
     """Whether a target that asks for the Helix block decode's one-launch norm and RoPE gets it
     (``TRTLLM_K31_DSPARK_HELIX_NORM_ROPE_KERNEL=0`` keeps :func:`rms_norm_rope`)."""
     return os.environ.get("TRTLLM_K31_DSPARK_HELIX_NORM_ROPE_KERNEL", "1") != "0"
+
+
+def dspark_tp_fusions_enabled() -> bool:
+    """Whether a target that asks for the drafter's row-parallel projections fused with their all-reduce and the
+    norm after it gets them (``TRTLLM_K31_DSPARK_TP_FUSIONS=1``; off without it)."""
+    return os.environ.get("TRTLLM_K31_DSPARK_TP_FUSIONS", "0") == "1"
 
 
 def fused_block_norm_rope(
@@ -438,6 +461,25 @@ class K31DSparkDraftModel(nn.Module):
             size in the Helix mapping's ``cp_config`` (``tokens_per_block``); without one it compiles at the first
             decode step, which the load says. A page table, rows or lengths the kernel does not take and a
             context-only drafter keep the PyTorch plan.
+        tp_fusions: each row-parallel projection, its all-reduce and the norm after it in two kernel launches
+            (``ops/spec/dspark_push_add_rmsnorm``). ``o_proj`` with the post-attention norm and the MLP down
+            projection with the next layer's input norm or the final norm: two launches instead of the three of the
+            projection, its all-reduce and the fused add and norm. ``fc`` with ``hidden_norm``: the whole
+            projection and its norm are two launches and no all-reduce; with the option each rank keeps its
+            columns of ``fc`` beside the whole weight (64 MB a rank on a group of eight) and projects its columns
+            of the captured features, and the group's all-reduce applies the norm: still two launches, on a
+            rank's share of the columns, with a collective that the whole projection does not have.
+            Not bit for bit: the push GEMM is not the library GEMM (the fused ``o_proj`` and down projection give
+            the three launches' bits in all but a few elements in ten thousand), and the split ``fc`` sums the
+            ranks' rounded partials where the whole projection rounds once. The kernels a step runs follow its row
+            count (the push GEMM's tactic, the fused form or the launches it replaces), so with the option a
+            request's draft depends on how many rows share its step.
+            The load compiles the kernels and decides the row counts that are fused: up to 192 rows that the push
+            GEMM has a tactic for, where the projections' all-reduce group runs MNNVL. It decides from the group,
+            the weights and the norms, which the ranks of the group have in common, and a step is fused by its row
+            count alone, so every rank takes the same branch (a rank that pushed alone would wait in the finish
+            kernel for the others); every other call runs as without the option. A context-only drafter ignores
+            the option.
     """
 
     # The engine DFlashWorker pages the context for a drafter that asks; dflash_forward reads a paged pool only.
@@ -469,6 +511,22 @@ class K31DSparkDraftModel(nn.Module):
     _helix_plan_kernel = False
     _helix_plan_kernel_warm = None
     _helix_plan_kernel_reported = False
+    # The row-parallel projections fused with their all-reduce and the norm after it (``tp_fusions``): the module of
+    # the two-launch forms once the load found the group they serve (None: every call runs the three launches), the
+    # row counts the load compiled each projection's fused form for (``o_proj`` and the MLP down projection of every
+    # layer, ``fc``; none: the projection is not fused), this rank's columns of ``fc`` with their slice of the
+    # captured features (None: ``fc`` is not split; the split reduces over the first layer's MLP group, read from
+    # that layer at the call: an ``AllReduce`` kept here would register as a submodule, which a class-level default
+    # hides), and whether the first fused block decode and ``fc`` call have been reported.
+    _tp_fusions = False
+    _tp_fusion_ops = None
+    _o_proj_rows = _NO_ROWS
+    _down_rows = _NO_ROWS
+    _fc_rows = _NO_ROWS
+    _fc_shard = None
+    _fc_columns = None
+    _tp_fusions_reported = False
+    _fc_shard_reported = False
     # No LiLiCorr head, DFlash2 convolutions or candidate selector, and no logit transform.
     _uses_lilicorr = False
     is_dflash2 = False
@@ -493,6 +551,7 @@ class K31DSparkDraftModel(nn.Module):
         helix_one_launch_partial: bool = False,
         helix_fused_norm_rope: bool = False,
         helix_plan_kernel: bool = False,
+        tp_fusions: bool = False,
     ):
         super().__init__()
         cfg = draft_config.pretrained_config
@@ -528,6 +587,7 @@ class K31DSparkDraftModel(nn.Module):
         self._helix_plan_kernel = (
             bool(helix_plan_kernel) and helix_mapping is not None and not context_kv_only
         )
+        self._tp_fusions = bool(tp_fusions) and not context_kv_only
         model_config = replace(draft_config, spec_config=None, lm_head_gather_output=False)
         # ModelConfig.extra_attrs is init=False, so replace() does not carry the shared custom-op registries.
         model_config.extra_attrs = draft_config.extra_attrs
@@ -680,6 +740,82 @@ class K31DSparkDraftModel(nn.Module):
             self._prewarm_fused_norm_rope(device)
         if self._helix_plan_kernel:
             self._prewarm_helix_plan_kernel(device)
+        if self._tp_fusions:
+            self._load_tp_fusions()
+
+    def _load_tp_fusions(self) -> None:
+        """Set up the fused row-parallel projections (``tp_fusions``) when the weights load: find the MNNVL group
+        the MLP down projection reduces over, keep this rank's columns of ``fc`` for it, compile every kernel the
+        fused calls launch, so that no step compiles one, and keep the row counts those kernels serve: ``o_proj``
+        and the down projection at the rows every layer's is served, ``fc`` at its own. A step is fused where its
+        row count is among them and nothing else is asked of it, so the ranks, which decode the same rows, take
+        the same branch. Without such a group nothing is set up and every call runs the three launches."""
+        layers = self.model.layers
+        all_reduce = layers[0].mlp.down_proj.all_reduce
+        group = mnnvl_group(all_reduce)
+        if group is None or group[0].tp_size <= 1:
+            logger.info(
+                "K3.1 DSpark drafter: the row-parallel projections' all-reduce is not an MNNVL group's, so they "
+                "keep the projection, the all-reduce and the norm as three launches"
+            )
+            return
+        # The two-launch forms are CuTe DSL kernels: imported only for a group they can serve.
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec import (
+            dspark_push_add_rmsnorm as ops,
+        )
+
+        world, rank = group[0].tp_size, group[0].tp_rank
+        start = time.perf_counter()
+        o_proj_rows = down_rows = None
+        for index, layer in enumerate(layers):
+            o_proj, down_proj = layer.self_attn.o_proj, layer.mlp.down_proj
+            # Each projection with the norm that reads its sum, as the block decode pairs them.
+            last = index + 1 == len(layers)
+            after = self.model.norm if last else layers[index + 1].input_layernorm
+            served = ops.k31_dspark_push_compile(
+                o_proj.weight,
+                o_proj.all_reduce,
+                layer.post_attention_layernorm.weight,
+                has_residual=True,
+            )
+            o_proj_rows = served if o_proj_rows is None else o_proj_rows & served
+            served = ops.k31_dspark_push_compile(
+                down_proj.weight, down_proj.all_reduce, after.weight, has_residual=True
+            )
+            down_rows = served if down_rows is None else down_rows & served
+        # fc is split only where the push GEMM has a tactic for a rank's columns, and every rank's slice of the
+        # features starts at a 32-byte address (columns of 16 BF16 elements); the whole weight stays for the calls
+        # the fused form does not serve.
+        features = self.fc.weight.shape[1]
+        width = features // world
+        fc_rows, fc_columns = _NO_ROWS, "whole"
+        if features == width * world and width % 16 == 0:
+            columns = slice(rank * width, (rank + 1) * width)
+            shard = self.fc.weight.data[:, columns].contiguous()
+            fc_rows = ops.k31_dspark_push_compile(
+                shard,
+                all_reduce,
+                self.hidden_norm.weight,
+                has_residual=False,
+                tokens_row_stride=features,
+            )
+            if fc_rows:
+                self._fc_shard, self._fc_columns = shard, columns
+                fc_columns = f"columns {columns.start} to {columns.stop} of {features}"
+        if not (o_proj_rows or down_rows or fc_rows):
+            logger.info(
+                f"K3.1 DSpark drafter: no fused kernel serves rank {rank}'s row-parallel projections over "
+                f"{world} ranks, which keep the projection, the all-reduce and the norm as three launches"
+            )
+            return
+        self._tp_fusion_ops = ops
+        self._o_proj_rows, self._down_rows, self._fc_rows = o_proj_rows, down_rows, fc_rows
+        logger.info(
+            f"K3.1 DSpark drafter: rank {rank} of {world} runs its row-parallel projections, their all-reduce and "
+            f"the norm after it in two kernel launches (kernels compiled at load in "
+            f"{time.perf_counter() - start:.1f} s): o_proj at {_row_spans(o_proj_rows)} rows, the MLP down "
+            f"projection at {_row_spans(down_rows)} rows, fc ({fc_columns}) at {_row_spans(fc_rows)} rows"
+        )
 
     def _prewarm_helix_plan_kernel(self, device: torch.device) -> None:
         """Compile the one-launch window plan of the Helix block decode at load, for the page size of the Helix
@@ -1027,8 +1163,52 @@ class K31DSparkDraftModel(nn.Module):
     # -- target features ---------------------------------------------------
 
     def project_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """``hidden_norm(fc(hidden_states))``: the captured target features in the drafter's hidden space."""
-        return self.hidden_norm(self.fc(hidden_states.to(self.fc.weight.dtype)))
+        """``hidden_norm(fc(hidden_states))``: the captured target features in the drafter's hidden space. Where
+        ``fc`` is split (``tp_fusions``), at a row count the load compiled the fused form for, each rank projects
+        its columns of the features and the group's all-reduce applies the norm; every rank holds the same
+        features."""
+        hidden_states = hidden_states.to(self.fc.weight.dtype)
+        if hidden_states.dim() == 2 and hidden_states.shape[0] in self._fc_rows:
+            shard, norm = self._fc_shard, self.hidden_norm
+            # The push GEMM reads this rank's columns where they are, out of contiguous rows at a 32-byte address.
+            # Rows that are not are copied: the call is the group's collective, which no rank may leave.
+            if not hidden_states.is_contiguous():
+                hidden_states = hidden_states.contiguous()
+            if hidden_states.data_ptr() % 32:
+                hidden_states = hidden_states.clone()
+            columns = hidden_states[:, self._fc_columns]
+            if not self._fc_shard_reported:
+                self._fc_shard_reported = True
+                logger.info(
+                    f"K3.1 DSpark drafter: fc projects this rank's {shard.shape[1]} of "
+                    f"{hidden_states.shape[-1]} feature columns and the all-reduce applies hidden_norm, in two "
+                    f"kernel launches (first at {columns.shape[0]} rows)"
+                )
+            return self._tp_fusion_ops.k31_dspark_push_rmsnorm(
+                columns,
+                shard,
+                self.model.layers[0].mlp.down_proj.all_reduce,
+                norm.weight,
+                norm.eps,
+            )
+        return self.hidden_norm(self.fc(hidden_states))
+
+    def _fused_projection(self, linear, x: torch.Tensor, residual: torch.Tensor, norm, rows):
+        """``norm(residual + all_reduce(x @ linear.weight^T))`` in two kernel launches (``tp_fusions``) at a row
+        count the load compiled the projection's fused form for (``rows``): ``(normed, residual)``, the residual
+        updated in place as the fused add and norm updates it. None at any other row count: the caller then runs
+        the projection, its all-reduce and the fused add and norm one after the other. The row count is all that
+        is asked, so every rank of the group takes the same branch; rows that are not contiguous are copied."""
+        if x.shape[0] not in rows:
+            return None
+        return self._tp_fusion_ops.k31_dspark_push_add_rmsnorm(
+            x.contiguous(),
+            linear.weight,
+            linear.all_reduce,
+            residual.contiguous(),
+            norm.weight,
+            norm.variance_epsilon,
+        )
 
     # -- shape / buffers ---------------------------------------------------
 
@@ -1191,14 +1371,19 @@ class K31DSparkDraftModel(nn.Module):
 
         hidden_states = noise_embedding.reshape(num_tokens, hidden)
         residual = None
-        for layer_idx, layer in enumerate(self.model.layers):
+        # ``h`` is the layer's normalized input once a fused MLP down projection of the layer before has applied
+        # this layer's input norm (``tp_fusions``); None while ``hidden_states`` still waits for the add and norm.
+        h = None
+        layers = self.model.layers
+        fused_launches = 0
+        for layer_idx, layer in enumerate(layers):
             attn = layer.self_attn
             norm = layer.input_layernorm
             if residual is None:
                 # A copy: the fused add + norm below updates the residual in place.
                 residual = hidden_states.clone()
                 h = flashinfer_rmsnorm(hidden_states, norm.weight, norm.variance_epsilon)
-            else:
+            elif h is None:
                 h, residual = flashinfer_fused_add_rmsnorm(
                     hidden_states, residual, norm.weight, norm.variance_epsilon
                 )
@@ -1248,7 +1433,7 @@ class K31DSparkDraftModel(nn.Module):
                     attn.kv_head_start,
                     attn.num_kv_heads_tp,
                 )
-                a = attn.o_proj(attn_out.reshape(num_tokens, attn.num_heads_tp * head_dim))
+                attn_out = attn_out.reshape(num_tokens, attn.num_heads_tp * head_dim)
             elif exchange is None:
                 # Only the proposed block is replicated; committed history remains in CP-owned pages.
                 attn_out = helix_gqa_window_attention(
@@ -1265,7 +1450,7 @@ class K31DSparkDraftModel(nn.Module):
                 # o_proj is row-parallel over the TP x CP group: this rank's heads of its TP rank's.
                 heads = attn.num_heads_tp_cp
                 attn_out = attn_out[:, helix.cp_rank * heads : (helix.cp_rank + 1) * heads]
-                a = attn.o_proj(attn_out.reshape(num_tokens, -1))
+                attn_out = attn_out.reshape(num_tokens, -1)
             else:
                 # The same decode with the ranks' partials exchanged by head shard: this rank's heads come back.
                 if self._helix_one_launch and not self._helix_one_launch_reported:
@@ -1280,19 +1465,42 @@ class K31DSparkDraftModel(nn.Module):
                     exchange,
                     self._helix_one_launch,
                 )
-                a = attn.o_proj(attn_out.reshape(num_tokens, -1))
+                attn_out = attn_out.reshape(num_tokens, -1)
 
+            # o_proj with the post-attention norm, then the MLP down projection with the norm that reads its sum:
+            # the next layer's input norm, or the final norm.
             norm = layer.post_attention_layernorm
-            h2, residual = flashinfer_fused_add_rmsnorm(
-                a, residual, norm.weight, norm.variance_epsilon
+            fused = self._fused_projection(attn.o_proj, attn_out, residual, norm, self._o_proj_rows)
+            fused_launches += fused is not None
+            if fused is None:
+                fused = flashinfer_fused_add_rmsnorm(
+                    attn.o_proj(attn_out), residual, norm.weight, norm.variance_epsilon
+                )
+            h2, residual = fused
+            gated = silu_and_mul(layer.mlp.gate_up_proj(h2))
+            last = layer_idx + 1 == len(layers)
+            norm = self.model.norm if last else layers[layer_idx + 1].input_layernorm
+            fused = self._fused_projection(
+                layer.mlp.down_proj, gated, residual, norm, self._down_rows
             )
-            hidden_states = layer.mlp.down_proj(silu_and_mul(layer.mlp.gate_up_proj(h2)))
+            fused_launches += fused is not None
+            if fused is None:
+                hidden_states, h = layer.mlp.down_proj(gated), None
+            else:
+                h, residual = fused
 
-        norm = self.model.norm
-        hidden_states, _ = flashinfer_fused_add_rmsnorm(
-            hidden_states, residual, norm.weight, norm.variance_epsilon
-        )
-        return hidden_states
+        if fused_launches and not self._tp_fusions_reported:
+            self._tp_fusions_reported = True
+            logger.info(
+                f"DSpark block decode: {fused_launches} of {2 * len(layers)} row-parallel projections run with "
+                f"their all-reduce and the norm after it in two kernel launches (first at {num_tokens} rows)"
+            )
+        if h is None:
+            norm = self.model.norm
+            h, _ = flashinfer_fused_add_rmsnorm(
+                hidden_states, residual, norm.weight, norm.variance_epsilon
+            )
+        return h
 
 
 __all__ = [
@@ -1303,6 +1511,7 @@ __all__ = [
     "K31DSparkDraftModel",
     "dspark_head_config",
     "dspark_norm_rope_kernel_enabled",
+    "dspark_tp_fusions_enabled",
     "fused_block_norm_rope",
     "rms_norm_rope",
     "split_fused_qkv",

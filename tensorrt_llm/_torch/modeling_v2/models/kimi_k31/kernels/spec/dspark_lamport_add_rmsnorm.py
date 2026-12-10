@@ -700,6 +700,83 @@ def _compiled(
     )
 
 
+def _variant(
+    world: int,
+    rows: int,
+    *,
+    one_shot: bool,
+    has_residual: bool,
+    use_pdl: bool,
+    early_trigger: Optional[bool],
+    pre_poll_trigger: Optional[bool],
+    pre_clear_trigger: Optional[bool],
+    two_shot_bits: bool,
+    write_residual: bool,
+) -> tuple:
+    """The arguments of :func:`_compiled` for a call of ``rows`` tokens on a group of ``world`` ranks."""
+    eff_write_res = bool(write_residual) and has_residual
+    cluster = cluster_for_rows(rows)
+    eff_two_shot_bits = bool(two_shot_bits) and bool(one_shot)
+    chunk = _lam.reduce_chunk(world, not eff_two_shot_bits if one_shot else False)
+    eff_early = (bool(use_pdl) and rows <= 16) if early_trigger is None else bool(early_trigger)
+    eff_pre_poll = (
+        (eff_early and dspark_ar_pre_poll_trigger_enabled())
+        if pre_poll_trigger is None
+        else (eff_early and bool(pre_poll_trigger))
+    )
+    eff_pre_clear = (
+        eff_pre_poll if pre_clear_trigger is None else (eff_pre_poll and bool(pre_clear_trigger))
+    )
+    poll_groups, helper_clear = lamport_finish_groups(cluster, world, bool(one_shot))
+    return (
+        world,
+        chunk,
+        bool(one_shot),
+        has_residual,
+        cluster,
+        bool(use_pdl),
+        eff_early,
+        eff_pre_poll,
+        eff_pre_clear,
+        _POLL_BATCH,
+        poll_groups,
+        helper_clear,
+        eff_two_shot_bits,
+        eff_write_res,
+    )
+
+
+def compile_dspark_lamport_add_rmsnorm(
+    world: int,
+    rows: int,
+    *,
+    one_shot: bool,
+    has_residual: bool,
+    use_pdl: bool = True,
+    two_shot_bits: bool = False,
+    write_residual: bool = True,
+) -> tuple:
+    """Compile, without a launch, the kernel :func:`dspark_lamport_add_rmsnorm` launches for ``rows`` tokens on a
+    group of ``world`` ranks with its default triggers, so that a load can compile what its steps launch. Returns
+    the variant compiled: calls of other row counts that give the same variant launch the same kernel."""
+    if not 1 <= rows <= MAX_ROWS:
+        raise ValueError(f"rows must be in [1, {MAX_ROWS}]; got {rows}")
+    variant = _variant(
+        world,
+        rows,
+        one_shot=one_shot,
+        has_residual=has_residual,
+        use_pdl=use_pdl,
+        early_trigger=None,
+        pre_poll_trigger=None,
+        pre_clear_trigger=None,
+        two_shot_bits=two_shot_bits,
+        write_residual=write_residual,
+    )
+    _compiled(*variant)
+    return variant
+
+
 def dspark_lamport_add_rmsnorm(
     ws: "_lam.LamportWorkspace",
     rows: int,
@@ -725,34 +802,19 @@ def dspark_lamport_add_rmsnorm(
     has_residual = residual is not None
     eff_write_res = bool(write_residual) and has_residual
     eff_res_out = residual if (res_out is None and has_residual) else res_out
-    cluster = cluster_for_rows(rows)
-    eff_two_shot_bits = bool(two_shot_bits) and bool(one_shot)
-    chunk = _lam.reduce_chunk(ws.world, not eff_two_shot_bits if one_shot else False)
-    eff_early = (bool(use_pdl) and rows <= 16) if early_trigger is None else bool(early_trigger)
-    eff_pre_poll = (
-        (eff_early and dspark_ar_pre_poll_trigger_enabled())
-        if pre_poll_trigger is None
-        else (eff_early and bool(pre_poll_trigger))
-    )
-    eff_pre_clear = (
-        eff_pre_poll if pre_clear_trigger is None else (eff_pre_poll and bool(pre_clear_trigger))
-    )
-    poll_groups, helper_clear = lamport_finish_groups(cluster, ws.world, bool(one_shot))
     fn = _compiled(
-        ws.world,
-        chunk,
-        bool(one_shot),
-        has_residual,
-        cluster,
-        bool(use_pdl),
-        eff_early,
-        eff_pre_poll,
-        eff_pre_clear,
-        _POLL_BATCH,
-        poll_groups,
-        helper_clear,
-        eff_two_shot_bits,
-        eff_write_res,
+        *_variant(
+            ws.world,
+            rows,
+            one_shot=one_shot,
+            has_residual=has_residual,
+            use_pdl=use_pdl,
+            early_trigger=early_trigger,
+            pre_poll_trigger=pre_poll_trigger,
+            pre_clear_trigger=pre_clear_trigger,
+            two_shot_bits=two_shot_bits,
+            write_residual=write_residual,
+        )
     )
     fn(
         Int64(residual.data_ptr() if has_residual else 0),
@@ -775,6 +837,7 @@ __all__ = [
     "MAX_ROWS",
     "DsparkLamportAddRMSNormKernel",
     "cluster_for_rows",
+    "compile_dspark_lamport_add_rmsnorm",
     "dspark_ar_multigroup_enabled",
     "dspark_ar_pre_poll_trigger_enabled",
     "dspark_lamport_add_rmsnorm",
