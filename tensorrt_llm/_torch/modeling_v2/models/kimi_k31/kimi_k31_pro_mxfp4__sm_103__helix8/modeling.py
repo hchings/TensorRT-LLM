@@ -4819,6 +4819,9 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             mask_token_id=spec_config.mask_token_id,
             context_kv_only=dflash2_context_kv_only(spec_config),
             helix_mapping=dspark_helix_mapping(draft_config),
+            # The drafter's CP group is the target's: its block decode exchanges the ranks' partials over the
+            # target's transport, as the MLA layers do.
+            helix_exchange_mapping=self.mapping_with_cp,
         )
         vocab_size = text_config_of(model_config.pretrained_config).vocab_size
         if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:
