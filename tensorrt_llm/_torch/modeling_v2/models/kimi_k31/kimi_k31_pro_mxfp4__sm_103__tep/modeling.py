@@ -230,7 +230,6 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.allreduce_module i
     FUSION_NONE,
     FUSION_RMS_NORM,
     allreduce_module,
-    mnnvl_group,
     tp_allreduce,
     uses_mnnvl,
 )
@@ -501,20 +500,12 @@ from ..kernels.gemm.splitk_chunked import (
     permute_gate_up_weight,
     run_chunked_splitk_swiglu,
 )
-from ..kernels.spec.dspark_lamport_add_rmsnorm import HIDDEN_SIZE as DSPARK_LAMPORT_NORM_HIDDEN
-from ..kernels.spec.dspark_lamport_add_rmsnorm import MAX_ROWS as DSPARK_LAMPORT_NORM_MAX_ROWS
-from ..kernels.spec.dspark_lamport_add_rmsnorm import dspark_lamport_add_rmsnorm
 from ..ops.attention.mla_query_e4m3 import k31_mla_query_e4m3
 from ..ops.attention.sparse_mla_prims_ts import full_lengths, k31_sparse_mla_prims_ts
 from ..ops.comm.lamport_allgather import RAISED_MAX_BYTES as LAMPORT_ALLGATHER_RAISED_MAX_BYTES
 from ..ops.comm.lamport_allgather import lamport_allgather
 from ..ops.comm.lamport_vocab_gather import lamport_vocab_gather, lamport_vocab_gather_serves
-from ..ops.comm.oproj_allreduce_push import (
-    DEFAULT_ONE_SHOT_MAX_BYTES,
-    lamport_workspace,
-    oproj_allreduce_push,
-    push_serves,
-)
+from ..ops.comm.oproj_allreduce_push import lamport_workspace, oproj_allreduce_push, push_serves
 from ..ops.comm.rows_alltoall import rows_alltoall
 from ..ops.comm.seq_parallel_rows_mnnvl import MAX_RANKS as SP_MNNVL_MAX_RANKS
 from ..ops.comm.seq_parallel_rows_mnnvl import (
@@ -548,13 +539,22 @@ from ..ops.moe.moe_head_shard import shard_views as _k31_head_shard_views
 from ..ops.norm.attn_res_mailbox_add_rmsnorm import k31_attn_res_mailbox_add_rmsnorm
 from ..ops.norm.oproj_push_attn_res_add_rmsnorm import k31_oproj_push_attn_res_add_rmsnorm
 from ..ops.spec import dflash2_ctx_methods as _dflash2_ctx_methods
-from ..ops.spec import dflash2_push_conv_add_rmsnorm as _k31_dflash2_push_mod
 from ..ops.spec.dflash2_conv_add_rmsnorm import (
     dflash2_conv_add_rmsnorm as k31_dflash2_conv_add_rmsnorm,
 )
 from ..ops.spec.dflash2_gen_prepare import k31_dflash2_gen_prepare
 from ..ops.spec.dflash2_push_conv_add_rmsnorm import k31_dflash2_push_conv_add_rmsnorm
 from ..ops.spec.draft_ring_seed import tep8_draft_ring_seed
+from ..ops.spec.dspark_push_add_rmsnorm import (
+    k31_dspark_push_add_rmsnorm as _k31_dspark_push_add_rmsnorm,
+)
+from ..ops.spec.dspark_push_add_rmsnorm import (
+    k31_dspark_push_add_rmsnorm_serves as _k31_dspark_push_add_rmsnorm_serves,
+)
+from ..ops.spec.dspark_push_add_rmsnorm import k31_dspark_push_rmsnorm as _k31_dspark_push_rmsnorm
+from ..ops.spec.dspark_push_add_rmsnorm import (
+    k31_dspark_push_rmsnorm_serves as _k31_dspark_push_rmsnorm_serves,
+)
 from ..ops.spec.fused_compute_probs_split import SplitStreams, fused_compute_probs_split
 from ..ops.spec.k31_dspark_gqa_ops import (
     DSPARK_PUSH_MAX_M,
@@ -6488,8 +6488,6 @@ class DraftModel(nn.Module):
 
 
 _K31_DSPARK_FUSED_GQA_ENV = "TRTLLM_K31_DSPARK_FUSED_GQA"
-_K31_DSPARK_AR_ONESHOT_ENV = "TRTLLM_K31_DSPARK_AR_ONESHOT"
-_K31_DSPARK_AR_ONESHOT_FORCE_MAX_BYTES = 4 * 1024 * 1024
 _K31_DSPARK_FUSED_BOOKKEEPING_ENV = "TRTLLM_K31_DSPARK_FUSED_BOOKKEEPING"
 _K31_FAST_EMBED_ENV = "TRTLLM_K31_FAST_EMBED"
 
@@ -6525,27 +6523,6 @@ def _k31_embed_tokens(embed_tokens: nn.Module, input_ids: torch.Tensor) -> torch
     ):
         return bf16_embed_gather(embed_tokens.weight, input_ids)
     return embed_tokens(input_ids)
-
-
-def _k31_dspark_ar_use_one_shot(rows: int, hidden: int, world: int) -> bool:
-    """Select one-shot vs two-shot Lamport transport for DSpark drafter row-parallel projections.
-
-    Defaults to two-shot for ``world >= 16`` (real 4-tray 16xGB300 MNNVL avoids the 1.835 MB
-    one-shot broadcast penalty) and one-shot for ``world <= 8`` at ``rows <= 15`` or within
-    ``DEFAULT_ONE_SHOT_MAX_BYTES``. ``TRTLLM_K31_DSPARK_AR_ONESHOT`` overrides the default
-    (bounded to ``_K31_DSPARK_AR_ONESHOT_FORCE_MAX_BYTES`` when forced on).
-    """
-    raw = os.environ.get(_K31_DSPARK_AR_ONESHOT_ENV)
-    if raw is not None and raw.strip() != "":
-        forced = raw.strip().lower() not in ("0", "false", "no", "off")
-        if not forced:
-            return False
-        return rows * hidden * world * 2 <= _K31_DSPARK_AR_ONESHOT_FORCE_MAX_BYTES
-    if world >= 16:
-        return False
-    return rows <= 15 or _k31_dflash2_push_mod._lam.one_shot_for(
-        rows, hidden, world, DEFAULT_ONE_SHOT_MAX_BYTES
-    )
 
 
 def _k31_is_power_of_two(value: int) -> bool:
@@ -6728,128 +6705,7 @@ def _k31_is_cuda_stream_capturing(is_cuda: bool) -> bool:
     return bool(is_cuda and torch.cuda.is_current_stream_capturing())
 
 
-def _k31_dspark_push_add_rmsnorm_serves(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    all_reduce,
-    residual: torch.Tensor,
-    norm_weight: torch.Tensor,
-) -> bool:
-    """Whether the 2-kernel push GEMM + multi-CTA Lamport finish / residual add / RMSNorm serves."""
-    max_rows = min(DSPARK_PUSH_MAX_M, DSPARK_LAMPORT_NORM_MAX_ROWS)
-    if (
-        not push_serves(x, weight, all_reduce)
-        or x.shape[0] > max_rows
-        or weight.shape[0] != DSPARK_LAMPORT_NORM_HIDDEN
-        or not residual.is_cuda
-        or not residual.is_contiguous()
-        or residual.dtype != torch.bfloat16
-        or not norm_weight.is_cuda
-        or not norm_weight.is_contiguous()
-        or norm_weight.dtype != torch.bfloat16
-    ):
-        return False
-    group = mnnvl_group(all_reduce)
-    return group is not None and 2 <= group[0].tp_size <= 64
-
-
-def _k31_dspark_push_add_rmsnorm(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    all_reduce,
-    residual: torch.Tensor,
-    norm_weight: torch.Tensor,
-    eps: float,
-    *,
-    res_out: Optional[torch.Tensor] = None,
-    write_residual: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """2-kernel row-parallel push GEMM + multi-CTA Lamport finish, residual add, and RMSNorm."""
-    rows, hidden = x.shape[0], weight.shape[0]
-    world = mnnvl_group(all_reduce)[0].tp_size
-    one_shot = _k31_dspark_ar_use_one_shot(rows, hidden, world)
-    two_shot_bits = one_shot and not _k31_dflash2_push_mod._lam.one_shot_for(
-        rows, hidden, world, DEFAULT_ONE_SHOT_MAX_BYTES
-    )
-    ws = lamport_workspace(all_reduce, rows, hidden, one_shot)
-    use_pdl = get_env_enable_pdl()
-    out = torch.empty_like(residual)
-    updated_res = residual if res_out is None else res_out
-    _k31_dflash2_push_mod._push_gemm.run_bf16_gemm_ar_push(
-        x, weight, ws, one_shot, out, use_pdl=use_pdl
-    )
-    dspark_lamport_add_rmsnorm(
-        ws,
-        rows,
-        residual,
-        norm_weight,
-        float(eps),
-        out,
-        one_shot=one_shot,
-        use_pdl=use_pdl,
-        two_shot_bits=two_shot_bits,
-        res_out=updated_res,
-        write_residual=write_residual,
-    )
-    return out, updated_res
-
-
 _K31_DSPARK_PUSH_ADD_RMSNORM_IMPL = _k31_dspark_push_add_rmsnorm
-
-
-def _k31_dspark_push_rmsnorm_serves(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    all_reduce,
-    norm_weight: torch.Tensor,
-) -> bool:
-    """Whether the 2-kernel push GEMM + multi-CTA Lamport finish / RMSNorm (no residual) serves."""
-    max_rows = min(DSPARK_PUSH_MAX_M, DSPARK_LAMPORT_NORM_MAX_ROWS)
-    if (
-        not push_serves(x, weight, all_reduce)
-        or x.shape[0] > max_rows
-        or weight.shape[0] != DSPARK_LAMPORT_NORM_HIDDEN
-        or not norm_weight.is_cuda
-        or not norm_weight.is_contiguous()
-        or norm_weight.dtype != torch.bfloat16
-    ):
-        return False
-    group = mnnvl_group(all_reduce)
-    return group is not None and 2 <= group[0].tp_size <= 64
-
-
-def _k31_dspark_push_rmsnorm(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    all_reduce,
-    norm_weight: torch.Tensor,
-    eps: float,
-) -> torch.Tensor:
-    """2-kernel row-parallel push GEMM + multi-CTA Lamport finish and RMSNorm (no residual)."""
-    rows, hidden = x.shape[0], weight.shape[0]
-    world = mnnvl_group(all_reduce)[0].tp_size
-    one_shot = _k31_dspark_ar_use_one_shot(rows, hidden, world)
-    two_shot_bits = one_shot and not _k31_dflash2_push_mod._lam.one_shot_for(
-        rows, hidden, world, DEFAULT_ONE_SHOT_MAX_BYTES
-    )
-    ws = lamport_workspace(all_reduce, rows, hidden, one_shot)
-    use_pdl = get_env_enable_pdl()
-    out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=x.device)
-    _k31_dflash2_push_mod._push_gemm.run_bf16_gemm_ar_push(
-        x, weight, ws, one_shot, out, use_pdl=use_pdl
-    )
-    dspark_lamport_add_rmsnorm(
-        ws,
-        rows,
-        None,
-        norm_weight,
-        float(eps),
-        out,
-        one_shot=one_shot,
-        use_pdl=use_pdl,
-        two_shot_bits=two_shot_bits,
-    )
-    return out
 
 
 class K31GqaDSparkForCausalLM(GQADSparkForCausalLM):
