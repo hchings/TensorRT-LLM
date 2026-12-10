@@ -164,6 +164,8 @@ def helix_gqa_window_plan(
     page_size: int,
     cp_size: int,
     cp_rank: int,
+    one_launch: bool = False,
+    rows: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The rows one Helix CP rank reads for a step's block decode, shared by every layer.
 
@@ -174,12 +176,18 @@ def helix_gqa_window_plan(
     its position.
 
     Args:
-        tables: ``[B, max_pages]`` this rank's pages of each request, by rank-local position page.
+        tables: ``[B, max_pages]`` this rank's pages of each request, by rank-local position page; with ``rows``,
+            the whole page table ``[table rows, max_pages]``.
         lengths: ``[B]`` committed context lengths ``L`` (the block starts there).
         block: queries per request.
         window: positions a query attends, itself included.
         page_size: tokens per pool page.
         cp_size, cp_rank: the Helix CP group size and this rank.
+        one_launch: build the plan in one kernel launch (``kernels/attention/dspark_helix_window_plan``) where
+            that kernel takes the inputs (an integer table and lengths on a GPU, a plan its tile holds) instead
+            of the chain of PyTorch kernels below. The same integers and flags, bit for bit.
+        rows: ``[>= B]`` the table row of each request, for a ``tables`` that is the whole page table: the
+            kernel reads the table by them, and the PyTorch chain gathers the requests' rows first.
 
     Returns:
         ``(pages, offsets, stored, visible)``: int64 ``[B, R]`` pool page and in-page offset of each past row
@@ -192,6 +200,22 @@ def helix_gqa_window_plan(
     )
 
     device = lengths.device
+    if one_launch:
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+            dspark_helix_window_plan as kernel,
+        )
+
+        table_rows = (
+            rows if rows is not None else torch.arange(lengths.shape[0], device=tables.device)
+        )
+        if kernel.dspark_helix_window_plan_runs(
+            tables, table_rows, lengths, block, window, page_size, cp_size
+        ):
+            return kernel.dspark_helix_window_plan(
+                tables, table_rows, lengths, block, window, page_size, cp_size, cp_rank
+            )
+    if rows is not None:
+        tables = tables.index_select(0, rows[: lengths.shape[0]].long())
     lengths = lengths.long()
     shard = HelixDraftShard(cp_size, cp_rank, page_size)
     bound = helix_gqa_window_past_rows(window, page_size, cp_size)
