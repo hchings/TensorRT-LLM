@@ -150,6 +150,12 @@ def gqa_window_attention_reference(
     return out.to(query.dtype)
 
 
+def helix_gqa_window_past_rows(window: int, page_size: int, cp_size: int) -> int:
+    """The most past window rows one Helix CP rank owns: the slots of its pages that the ``window - 1`` positions
+    below a block can touch, ``ceil((window - 1) / (page_size * cp_size)) * page_size``."""
+    return -(-(window - 1) // (page_size * cp_size)) * page_size
+
+
 def helix_gqa_window_plan(
     tables: torch.Tensor,
     lengths: torch.Tensor,
@@ -163,8 +169,8 @@ def helix_gqa_window_plan(
 
     Global page ``g`` of a request belongs to CP rank ``g % cp_size``, which stores its pages back to back
     (``ops/spec/helix_draft_shard``), so the past window rows a rank owns, positions ``[max(0, L - window + 1), L)``
-    on its pages, are one run of its local slots: at most ``ceil((window - 1) / (page_size * cp_size)) *
-    page_size`` of them. The block's rows are replicated on every rank, and each is counted by the rank that owns
+    on its pages, are one run of its local slots: at most :func:`helix_gqa_window_past_rows` of them. The block's
+    rows are replicated on every rank, and each is counted by the rank that owns
     its position.
 
     Args:
@@ -188,7 +194,7 @@ def helix_gqa_window_plan(
     device = lengths.device
     lengths = lengths.long()
     shard = HelixDraftShard(cp_size, cp_rank, page_size)
-    bound = -(-(window - 1) // (page_size * cp_size)) * page_size
+    bound = helix_gqa_window_past_rows(window, page_size, cp_size)
     first = shard.local_lengths((lengths - (window - 1)).clamp_min(0))
     count = shard.local_lengths(lengths) - first
     index = torch.arange(bound, device=device)
@@ -220,6 +226,7 @@ def helix_gqa_window_partial(
     head_dim: int,
     kv_head_start: int = 0,
     num_local_kv_heads: Optional[int] = None,
+    one_launch: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """One Helix CP rank's partial of the block decode over the rows it owns, in FP32.
 
@@ -232,12 +239,29 @@ def helix_gqa_window_partial(
         num_kv_heads, head_dim: the layout of a row.
         kv_head_start: first KV head this rank's query heads read (their heads are consecutive).
         num_local_kv_heads: KV heads this rank's query heads read; every KV head by default.
+        one_launch: run the decode as one kernel launch (``kernels/attention/dspark_helix_window_partial``)
+            where that kernel takes the inputs (BF16 rows and queries on a GPU) instead of the chain of PyTorch
+            kernels below. The kernel adds in another order and keeps the FP32 mantissa in the value product: its
+            partial is within one BF16 rounding step of this function's under IEEE FP32 matmul
+            (``catalog/_op.true_fp32_matmul``), and its log-sum-exp within FP32 rounding.
 
     Returns:
         ``(partial, lse)``: ``[B * block, H, head_dim]`` this rank's attention output in the query's dtype (zeros
         for a query with no visible row here) and ``[B * block, H]`` the base-2 log-sum-exp of its scores (``-inf``
         there), which :func:`..spec.helix_draft_shard.combine_helix_partials` merges over the ranks.
     """
+    # The kernel reads every KV head; a rank holding a slice of them (Helix TP x CP) takes the chain below.
+    if one_launch and kv_head_start == 0 and num_local_kv_heads in (None, num_kv_heads):
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+            dspark_helix_window_partial as kernel,
+        )
+
+        if kernel.dspark_helix_window_partial_runs(
+            query, pool, plan, block_rows, num_kv_heads, head_dim
+        ):
+            return kernel.dspark_helix_window_partial(
+                query, pool, plan, block_rows, num_kv_heads, head_dim
+            )
     pages, offsets, stored, visible = plan
     batch, block = visible.shape[:2]
     num_heads = query.shape[1]
@@ -304,6 +328,7 @@ def helix_gqa_window_shard_attention(
     num_kv_heads: int,
     head_dim: int,
     mapping,
+    one_launch: bool = False,
 ) -> torch.Tensor:
     """This rank's head shard of the block decode over a context page-sharded over the Helix CP ranks.
 
@@ -318,6 +343,7 @@ def helix_gqa_window_shard_attention(
             BF16 or FP16, which the exchange carries.
         mapping: the Helix CP mapping of the group that shards the context. Its ``cp_config`` picks the transport
             of the exchange: the NCCL all-to-all, or the MNNVL FIFO, whose workspace is cached by mapping.
+        one_launch: the rank's partial in one kernel launch (:func:`helix_gqa_window_partial`).
 
     Returns:
         ``[B * block, H // cp_size, head_dim]`` in the query's dtype: query heads
@@ -325,7 +351,9 @@ def helix_gqa_window_shard_attention(
     """
     from tensorrt_llm._torch.attention.attention import _helix_post_process
 
-    partial, lse = helix_gqa_window_partial(query, pool, plan, block_rows, num_kv_heads, head_dim)
+    partial, lse = helix_gqa_window_partial(
+        query, pool, plan, block_rows, num_kv_heads, head_dim, one_launch=one_launch
+    )
     rows, num_heads = lse.shape
     heads = num_heads // mapping.cp_size
     # A query with no visible row on this rank is already the combine's no-op (a zero partial and an LSE of -inf),
@@ -347,6 +375,7 @@ __all__ = [
     "gqa_window_attention_reference",
     "helix_gqa_window_attention",
     "helix_gqa_window_partial",
+    "helix_gqa_window_past_rows",
     "helix_gqa_window_plan",
     "helix_gqa_window_shard_attention",
 ]

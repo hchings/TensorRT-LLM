@@ -23,11 +23,14 @@ projects the queries of its TP rank's heads (every head's at TP 1), attends over
 (``ops/attention/dspark_window.helix_gqa_window_attention``, merged over its CP group) and keeps its ``1 / cp`` of
 those heads before ``o_proj``, which is row-parallel over the TP x CP group. A target that hands the drafter its
 Helix CP mapping (``helix_exchange_mapping``) has the ranks exchange those head shards and merge them in one kernel
-instead (``ops/attention/dspark_window.helix_gqa_window_shard_attention``).
+instead (``ops/attention/dspark_window.helix_gqa_window_shard_attention``), and may have each rank attend over its pages in
+one kernel launch (``helix_one_launch_partial``: ``kernels/attention/dspark_helix_window_partial``, compiled when
+the weights load).
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import Dict, Optional
 
@@ -45,6 +48,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window
     dspark_window_rows,
     gqa_window_attention,
     helix_gqa_window_attention,
+    helix_gqa_window_past_rows,
     helix_gqa_window_plan,
     helix_gqa_window_shard_attention,
 )
@@ -356,6 +360,10 @@ class K31DSparkDraftModel(nn.Module):
         helix_exchange_mapping: the target's Helix CP mapping, when the drafter's CP group is the target's. The
             block decode then exchanges the ranks' partials as the target's attention layers do, over the
             transport that mapping's ``cp_config`` picks; without it the partials are all-gathered.
+        helix_one_launch_partial: with ``helix_exchange_mapping``, each rank's partial of the block decode in one
+            kernel launch (``kernels/attention/dspark_helix_window_partial``) instead of a chain of torch kernels.
+            The kernel is compiled when the weights load, for the page size in that mapping's ``cp_config``
+            (``tokens_per_block``); a context-only drafter, which decodes no block, ignores the option.
     """
 
     # The engine DFlashWorker pages the context for a drafter that asks; dflash_forward reads a paged pool only.
@@ -368,6 +376,11 @@ class K31DSparkDraftModel(nn.Module):
     _ctx_ring_rows = None
     # The positions the worker serves, published before the first forward; None keeps the config's table length.
     _runtime_position_ceiling = None
+    # The Helix block decode's partial in one kernel launch (``helix_one_launch_partial``), the ``(block, past
+    # rows)`` that kernel was compiled for at load, and whether the first block decode has reported its path.
+    _helix_one_launch = False
+    _helix_one_launch_warm = None
+    _helix_one_launch_reported = False
     # No LiLiCorr head, DFlash2 convolutions or candidate selector, and no logit transform.
     _uses_lilicorr = False
     is_dflash2 = False
@@ -389,6 +402,7 @@ class K31DSparkDraftModel(nn.Module):
         context_kv_only: bool = False,
         helix_mapping: Optional[Mapping] = None,
         helix_exchange_mapping: Optional[Mapping] = None,
+        helix_one_launch_partial: bool = False,
     ):
         super().__init__()
         cfg = draft_config.pretrained_config
@@ -413,6 +427,11 @@ class K31DSparkDraftModel(nn.Module):
                 f"DSpark block decode exchanges its Helix partials by head shard over CP{helix_mapping.cp_size} "
                 f"({transport} all-to-all); rank {helix_mapping.cp_rank} merges its own heads"
             )
+        if helix_one_launch_partial and self._helix_exchange_mapping is None:
+            raise ValueError(
+                "The DSpark drafter's one-launch window partial is the partial of its Helix exchange."
+            )
+        self._helix_one_launch = bool(helix_one_launch_partial) and not context_kv_only
         model_config = replace(draft_config, spec_config=None, lm_head_gather_output=False)
         # ModelConfig.extra_attrs is init=False, so replace() does not carry the shared custom-op registries.
         model_config.extra_attrs = draft_config.extra_attrs
@@ -554,6 +573,67 @@ class K31DSparkDraftModel(nn.Module):
             logger.warning(
                 f"K3.1 DSpark drafter: {len(unused)} checkpoint tensors are not loaded: "
                 f"{unused[:8]}{' ...' if len(unused) > 8 else ''}"
+            )
+        if self._helix_one_launch:
+            self._prewarm_helix_window_kernel(device)
+
+    def _prewarm_helix_window_kernel(self, device: torch.device) -> None:
+        """Compile the one-launch window partial of the Helix block decode at load, so that the first decode step
+        does not. The kernel is compiled for the plan's past rows, which follow the page size: the exchange
+        mapping's ``cp_config`` carries it (``tokens_per_block``, the KV cache's). Without one the kernel compiles
+        at the first decode step."""
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dspark_helix_window_partial import (
+            dspark_helix_window_heads_per_program,
+            prewarm_dspark_helix_window_partial,
+        )
+
+        helix = self._helix_mapping
+        page_size = self._helix_exchange_mapping.cp_config.get("tokens_per_block")
+        if not page_size:
+            logger.info(
+                "DSpark block decode: the one-launch window partial compiles at the first decode step (no "
+                "cp_config.tokens_per_block to size it by at load)"
+            )
+            return
+        past = helix_gqa_window_past_rows(self._window, int(page_size), helix.cp_size)
+        start = time.perf_counter()
+        if not prewarm_dspark_helix_window_partial(
+            device, self._num_heads, self.num_kv_heads, self.head_dim, self.block_size, past
+        ):
+            return
+        self._helix_one_launch_warm = (self.block_size, past)
+        heads = dspark_helix_window_heads_per_program(
+            self._num_heads, self.num_kv_heads, self.block_size
+        )
+        logger.info(
+            f"DSpark block decode: one-launch window partial compiled at load in "
+            f"{time.perf_counter() - start:.1f} s (rank {helix.cp_rank}: block {self.block_size}, {past} past "
+            f"rows, {heads} query heads per program)"
+        )
+
+    def _report_helix_one_launch(self, query, pool, plan, block_rows) -> None:
+        """Say once, at the first block decode, whether this rank's window partial runs in one kernel launch. A
+        query or pool the kernel does not take (not BF16 on a GPU) keeps the PyTorch partial."""
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dspark_helix_window_partial import (
+            dspark_helix_window_partial_runs,
+        )
+
+        self._helix_one_launch_reported = True
+        rank = self._helix_mapping.cp_rank
+        shape = (plan[3].shape[1], plan[0].shape[1])
+        if dspark_helix_window_partial_runs(
+            query, pool, plan, block_rows, self.num_kv_heads, self.head_dim
+        ):
+            compiled = "at load" if shape == self._helix_one_launch_warm else "at this step"
+            logger.info(
+                f"DSpark block decode: rank {rank}'s window partial runs in one kernel launch (block "
+                f"{shape[0]}, {shape[1]} past rows, compiled {compiled})"
+            )
+        else:
+            self._helix_one_launch = False
+            logger.warning(
+                f"DSpark block decode: the one-launch window partial does not take {query.dtype} queries over "
+                f"{pool.dtype} rows; rank {rank} keeps the PyTorch partial"
             )
 
     def _load_markov_head(self, weights: Dict, device: torch.device) -> set:
@@ -853,8 +933,17 @@ class K31DSparkDraftModel(nn.Module):
                 a = attn.o_proj(attn_out.reshape(num_tokens, -1))
             else:
                 # The same decode with the ranks' partials exchanged by head shard: this rank's heads come back.
+                if self._helix_one_launch and not self._helix_one_launch_reported:
+                    self._report_helix_one_launch(query, pool, helix_plan, block_rows)
                 attn_out = helix_gqa_window_shard_attention(
-                    query, pool, helix_plan, block_rows, num_kv_heads, head_dim, exchange
+                    query,
+                    pool,
+                    helix_plan,
+                    block_rows,
+                    num_kv_heads,
+                    head_dim,
+                    exchange,
+                    self._helix_one_launch,
                 )
                 a = attn.o_proj(attn_out.reshape(num_tokens, -1))
 
