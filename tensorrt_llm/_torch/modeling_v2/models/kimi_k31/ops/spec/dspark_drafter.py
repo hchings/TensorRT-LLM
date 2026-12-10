@@ -432,6 +432,12 @@ class K31DSparkDraftModel(nn.Module):
             (``_build_fused_qkv_weights``); the kernel is compiled when the weights load. Query heads that are no
             whole groups per KV head on this rank, hidden states that are not BF16 on a GPU and a context-only
             drafter keep the PyTorch chain.
+        helix_plan_kernel: with ``helix_mapping``, the rows each rank's block decode reads planned in one kernel
+            launch (``kernels/attention/dspark_helix_window_plan``) instead of the PyTorch plan's chain of kernels:
+            the same integers and flags, bit for bit. The kernel is compiled when the weights load, for the page
+            size in the Helix mapping's ``cp_config`` (``tokens_per_block``); without one it compiles at the first
+            decode step, which the load says. A page table, rows or lengths the kernel does not take and a
+            context-only drafter keep the PyTorch plan.
     """
 
     # The engine DFlashWorker pages the context for a drafter that asks; dflash_forward reads a paged pool only.
@@ -457,6 +463,12 @@ class K31DSparkDraftModel(nn.Module):
     _helix_fused_norm_rope_reported = False
     _fused_qkv_weight = None
     _block_row_slots_by_count = None
+    # The Helix block decode's window plan in one kernel launch (``helix_plan_kernel``), what that kernel was
+    # compiled for at load (``(block, window, page size)`` and the dtypes of the page table, the table rows and the
+    # lengths), and whether the first block decode has reported its path.
+    _helix_plan_kernel = False
+    _helix_plan_kernel_warm = None
+    _helix_plan_kernel_reported = False
     # No LiLiCorr head, DFlash2 convolutions or candidate selector, and no logit transform.
     _uses_lilicorr = False
     is_dflash2 = False
@@ -480,6 +492,7 @@ class K31DSparkDraftModel(nn.Module):
         helix_exchange_mapping: Optional[Mapping] = None,
         helix_one_launch_partial: bool = False,
         helix_fused_norm_rope: bool = False,
+        helix_plan_kernel: bool = False,
     ):
         super().__init__()
         cfg = draft_config.pretrained_config
@@ -511,6 +524,9 @@ class K31DSparkDraftModel(nn.Module):
         self._helix_one_launch = bool(helix_one_launch_partial) and not context_kv_only
         self._helix_fused_norm_rope = (
             bool(helix_fused_norm_rope) and helix_mapping is not None and not context_kv_only
+        )
+        self._helix_plan_kernel = (
+            bool(helix_plan_kernel) and helix_mapping is not None and not context_kv_only
         )
         model_config = replace(draft_config, spec_config=None, lm_head_gather_output=False)
         # ModelConfig.extra_attrs is init=False, so replace() does not carry the shared custom-op registries.
@@ -662,6 +678,79 @@ class K31DSparkDraftModel(nn.Module):
         if self._helix_fused_norm_rope:
             self._refresh_fused_qkv_weights()
             self._prewarm_fused_norm_rope(device)
+        if self._helix_plan_kernel:
+            self._prewarm_helix_plan_kernel(device)
+
+    def _prewarm_helix_plan_kernel(self, device: torch.device) -> None:
+        """Compile the one-launch window plan of the Helix block decode at load, for the page size of the Helix
+        mapping's ``cp_config`` and the dtypes of a step's page table (int32), table rows and lengths (int64), so
+        that the first decode step does not compile it. Without a page size there the kernel compiles at the first
+        decode step, with a warning here."""
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dspark_helix_window_plan import (
+            prewarm_dspark_helix_window_plan,
+        )
+
+        helix = self._helix_mapping
+        mapping = helix if self._helix_exchange_mapping is None else self._helix_exchange_mapping
+        page_size = (getattr(mapping, "cp_config", None) or {}).get("tokens_per_block")
+        if not page_size:
+            logger.warning(
+                f"DSpark block decode: rank {helix.cp_rank}'s one-launch window plan is not compiled at load (no "
+                f"cp_config.tokens_per_block to size it by): it compiles at the first decode step"
+            )
+            return
+        dtypes = (torch.int32, torch.int64, torch.int64)
+        start = time.perf_counter()
+        if prewarm_dspark_helix_window_plan(
+            device,
+            self.block_size,
+            self._window,
+            int(page_size),
+            helix.cp_size,
+            helix.cp_rank,
+            *dtypes,
+        ):
+            self._helix_plan_kernel_warm = (self.block_size, self._window, int(page_size), *dtypes)
+            logger.info(
+                f"DSpark block decode: one-launch window plan compiled at load in "
+                f"{time.perf_counter() - start:.1f} s (rank {helix.cp_rank}: block {self.block_size}, window "
+                f"{self._window}, pages of {int(page_size)})"
+            )
+
+    def _report_helix_plan_kernel(
+        self,
+        tables: torch.Tensor,
+        rows: torch.Tensor,
+        lengths: torch.Tensor,
+        block: int,
+        page_size: int,
+    ) -> bool:
+        """Say once, at the first block decode, whether this rank's window plan runs in one kernel launch, and
+        whether the load compiled the kernel for this step's sizes and dtypes; a table, rows or lengths the kernel
+        does not take keep the PyTorch plan. Returns whether it runs."""
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.dspark_helix_window_plan import (
+            dspark_helix_window_plan_runs,
+        )
+
+        self._helix_plan_kernel_reported = True
+        helix = self._helix_mapping
+        if dspark_helix_window_plan_runs(
+            tables, rows, lengths, block, self._window, page_size, helix.cp_size
+        ):
+            step = (block, self._window, page_size, tables.dtype, rows.dtype, lengths.dtype)
+            compiled = "at load" if step == self._helix_plan_kernel_warm else "at this step"
+            logger.info(
+                f"DSpark block decode: rank {helix.cp_rank}'s window plan runs in one kernel launch (block "
+                f"{block}, window {self._window}, pages of {page_size}, compiled {compiled})"
+            )
+            return True
+        self._helix_plan_kernel = False
+        logger.warning(
+            f"DSpark block decode: the one-launch window plan does not take a {tables.dtype} page table with "
+            f"{rows.dtype} rows and {lengths.dtype} lengths on {lengths.device} for a block of {block} and a "
+            f"window of {self._window}; rank {helix.cp_rank} keeps the PyTorch plan"
+        )
+        return False
 
     def _fused_norm_rope_takes_heads(self, num_heads: int) -> bool:
         """Whether the one-launch norm and RoPE takes this rank's ``num_heads`` query heads: its kernel reads whole
@@ -1047,10 +1136,16 @@ class K31DSparkDraftModel(nn.Module):
         num_kv_heads = self.num_kv_heads
 
         ctx_len = num_ctx_per_req[:batch].long()
-        page_tables = ctx_page_table.index_select(0, ctx_cache_batch_idx.long()).long()
         page_size = ctx_kv_cache[0].shape[-2]
         helix = self._helix_mapping
         exchange = self._helix_exchange_mapping
+        one_launch_plan = helix is not None and self._helix_plan_kernel
+        if one_launch_plan and not self._helix_plan_kernel_reported:
+            one_launch_plan = self._report_helix_plan_kernel(
+                ctx_page_table, ctx_cache_batch_idx, ctx_len, block_size, page_size
+            )
+        if not one_launch_plan:
+            page_tables = ctx_page_table.index_select(0, ctx_cache_batch_idx.long()).long()
         if helix is None:
             block_pos = ctx_len.view(-1, 1) + torch.arange(block_size, device=device)
             block_pos = dflash2_ring_positions(block_pos, self._ctx_ring_rows)
@@ -1058,6 +1153,19 @@ class K31DSparkDraftModel(nn.Module):
             store_offsets = (block_pos % page_size).view(-1)
             rows, visible = dspark_window_rows(
                 ctx_len, page_tables, block_size, page_size, self._window, self._ctx_ring_rows
+            )
+        elif one_launch_plan:
+            # The kernel reads the page table by the requests' rows: no gather of them first.
+            helix_plan = helix_gqa_window_plan(
+                ctx_page_table,
+                ctx_len,
+                block_size,
+                self._window,
+                page_size,
+                helix.cp_size,
+                helix.cp_rank,
+                one_launch=True,
+                rows=ctx_cache_batch_idx,
             )
         else:
             helix_plan = helix_gqa_window_plan(
