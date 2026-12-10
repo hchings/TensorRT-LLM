@@ -151,3 +151,118 @@ def test_splitk_push_cells(name, spec, mpi_pool_executor) -> None:
         assert r["served"], r
         assert r["shape"] == (spec["rows"], spec["hidden"]), r
         assert r["element_ulp"] <= ELEMENT_ULP and r["rms_ulp"] <= RMS_ULP, r
+
+
+# The push chain on an MXFP8 weight (the copy a target quantizes from its BF16 o_proj weight): K of the attention
+# TP 8 shard, over the row counts of the MXFP8 push GEMM's tactics and one past its last row.
+_MXFP8_SPECS = (
+    ("tp8_m1_mxfp8", dict(world=4, rows=1, k=1536, hidden=7168)),
+    ("tp8_m8_mxfp8", dict(world=4, rows=8, k=1536, hidden=7168)),
+    ("tp8_m24_mxfp8", dict(world=4, rows=24, k=1536, hidden=7168)),
+    ("tp8_m48_mxfp8", dict(world=4, rows=48, k=1536, hidden=7168)),
+    ("tp8_m96_mxfp8", dict(world=4, rows=96, k=1536, hidden=7168)),
+    ("tp8_m128_mxfp8", dict(world=4, rows=128, k=1536, hidden=7168)),
+    ("tp8_m129_mxfp8_fallback", dict(world=4, rows=129, k=1536, hidden=7168)),
+)
+# Relative error of the MXFP8 chain: against the sum of the products of the dequantized operands (the BF16
+# rounding of each rank's partial and of the sum), and against the BF16 chain (weight and input rows rounded to E4M3).
+MXFP8_TOL_VS_DEQUANTIZED, MXFP8_TOL_VS_BF16 = 0.02, 0.06
+
+
+def _rank_mxfp8_cell(spec: dict, seed: int) -> dict:
+    import tensorrt_llm
+    from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm import lamport_ar
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm import mxfp8_lowm_gemm
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm import oproj_allreduce_push as opm
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.allreduce_module import (
+        allreduce_module,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
+        mxfp8_project,
+        mxfp8_quantize_weight,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.rubin_mxfp8_gemm import (
+        dequantize_mxfp8,
+        mxfp8_scales_to_r128c4,
+        quantize_mxfp8_reference,
+    )
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    _, ar = tray_allreduce(rank, WORLD, gpus_per_node=4)
+    assert ar.mnnvl_allreduce is not None, "MNNVL was not built on this tray"
+
+    def rel(got: torch.Tensor, want: torch.Tensor) -> float:
+        return ((got.float() - want.float()).norm() / (want.float().norm() + 1e-6)).item()
+
+    def bits(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.contiguous().view(torch.int16)
+
+    def compiled() -> list:
+        return [
+            builder.cache_info().currsize
+            for builder in (
+                mxfp8_lowm_gemm._compiled_low_ar_push_kernel,
+                mxfp8_lowm_gemm._compiled_mid_ar_push_kernel,
+                mxfp8_lowm_gemm._compiled_mid_quant,
+                lamport_ar._compiled_finish,
+            )
+        ]
+
+    xs, ws = _inputs(spec, seed)
+    quantized = [mxfp8_quantize_weight(w) for w in ws]
+    x, (w8, scale) = xs[rank], quantized[rank]
+    # What a target does when it builds the copy: the chain's kernels compile here, for every row count.
+    warmed = opm.prewarm_mxfp8_push(w8, scale, ar, opm.MXFP8_PUSH_MAX_ROWS)
+    at_load = compiled()
+    with torch.inference_mode():
+        with validating(oproj_allreduce_push):
+            out = oproj_allreduce_push(x, w8, ar, scale)
+        again = oproj_allreduce_push(x, w8, ar, scale)
+        compiled_at_load = compiled() == at_load
+        current = allreduce_module(mxfp8_project(x, w8, scale), ar, 0, None, None)
+        bf16_chain = oproj_allreduce_push(x, ws[rank], ar)
+        acc = None
+        with true_fp32_matmul():
+            for x_r, (w_r, s_r) in zip(xs, quantized):
+                x_values, x_scales = quantize_mxfp8_reference(x_r)
+                x_dq = dequantize_mxfp8(x_values, mxfp8_scales_to_r128c4(x_scales))
+                part = x_dq @ dequantize_mxfp8(w_r, s_r).t()
+                acc = part if acc is None else acc + part
+    return dict(
+        rank=rank,
+        shape=tuple(out.shape),
+        dtype=str(out.dtype),
+        served=opm.push_serves(x, w8, ar, scale),
+        warmed=warmed,
+        compiled_at_load=compiled_at_load,
+        rel_dequantized=rel(out, acc),
+        rel_bf16=rel(out, bf16_chain),
+        repeat_equal=bool(torch.equal(bits(out), bits(again))),
+        current_equal=bool(torch.equal(bits(out), bits(current))),
+        crc=zlib.crc32(bits(out).cpu().numpy().tobytes()),
+    )
+
+
+@_marks(on_ranks(WORLD, 103, cutedsl=True))
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+@pytest.mark.parametrize("name,spec", _MXFP8_SPECS, ids=[s[0] for s in _MXFP8_SPECS])
+def test_mxfp8_weight_push_cells(name, spec, mpi_pool_executor) -> None:
+    seed = zlib.crc32(name.encode()) % 2**31
+    results = run_per_rank(mpi_pool_executor, _rank_mxfp8_cell, spec, seed, world=WORLD)
+    for r in results:
+        assert r["shape"] == (spec["rows"], spec["hidden"]) and r["dtype"] == "torch.bfloat16", r
+        # The MXFP8 push GEMM serves up to 128 rows; past them the op is the MXFP8 projection and the engine
+        # all-reduce, bit for bit.
+        assert r["served"] == (spec["rows"] <= 128), r
+        assert r["served"] or r["current_equal"], r
+        # The warm-up compiled the push GEMM and the finish the served call launched.
+        assert r["warmed"] > 0, r
+        assert r["compiled_at_load"] or not r["served"], r
+        assert r["rel_dequantized"] <= MXFP8_TOL_VS_DEQUANTIZED, r
+        assert r["rel_bf16"] <= MXFP8_TOL_VS_BF16, r
+        assert r["repeat_equal"], r
+    # Every rank holds the same bits.
+    assert len({r["crc"] for r in results}) == 1, results

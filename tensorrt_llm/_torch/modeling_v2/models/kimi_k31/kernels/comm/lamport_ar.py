@@ -980,11 +980,27 @@ def run_lamport_finish_in_place(
     )
 
 
+def compile_lamport_finish(
+    world: int,
+    hidden: int,
+    one_shot: bool,
+    use_pdl: bool = True,
+    cpp_one_shot: bool | None = None,
+    *,
+    gather: bool = True,
+) -> None:
+    """Compile, without launching it, the kernel :func:`run_lamport_finish` (with ``gather`` False:
+    :func:`run_lamport_finish_in_place`) launches over ``world`` ranks for these arguments, so that
+    the call itself compiles nothing."""
+    _compiled_finish(world, hidden, one_shot, use_pdl, cpp_one_shot, gather)
+
+
 __all__ = [
     "LamportFinishKernel",
     "LamportWorkspace",
     "arrive_finish",
     "clear_dirty_stages",
+    "compile_lamport_finish",
     "finish_two_shot_v4",
     "one_shot_for",
     "poll_reduce_v4",
