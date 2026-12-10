@@ -60,6 +60,9 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
   stream while the calling stream predicts the step's Top-K (`helix_mla_predict`: the indexer logits, this rank's
   Top-K and the CP merge); the attention call takes that prediction, and the CP combine or the value exchange
   follows as on one stream;
+* DSpark, with `TRTLLM_K31_DSPARK_TP_FUSIONS=1` only: two kernels of that target's drafter, the BF16 push GEMM and
+  the finish kernel with the residual add and the RMSNorm (`ops/spec/dspark_push_add_rmsnorm`), under the family's
+  drafter;
 * the eager forward on one large chunk of the interpreter's data stack (`run_on_large_datastack_chunk`).
 
 **What it runs from the general target:**
@@ -76,16 +79,17 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
 **Not on this target** (parts of the attention-TP perf target that belong to its MLA attention, its drafter or its
 cache manager): the packed MLA input projection, the token-sharded sparse MLA prefill, the GVR decode Top-K's early
 release, the drafter and worker kernels of that target (the vocab-parallel logits gather among them), its standalone
-DSpark drafter (the engine's GQA drafter over the separate draft KV cache, with its kernels) and sharded cold pages.
-Sequence-parallel prefill is kept in the code and switched off.
+DSpark drafter (the engine's GQA drafter over the separate draft KV cache) with its kernels, the two listed above
+aside, and sharded cold pages. Sequence-parallel prefill is kept in the code and switched off.
 
 **Shared with the family.** The family's top level holds routing (`routing.py`), the config and the engine hooks
 (`config.py`), the input processor (`input_processor.py`), and the ops and kernels the targets call
 (`ops/<category>/`, `kernels/<category>/`): among them the DSA attention, metadata, indexer and graph ops and the
 Helix support (`ops/attention/`), the routed experts (`ops/moe/routed_experts`), the hybrid KDA (+ DSA index-key)
 cache managers (`ops/ssm/`), the DFlash2 selection, sampling, verification, ring and draft-page ops (`ops/spec/`) and
-the standalone DSpark drafter with its config reader, worker policies and window attention (`ops/spec/dspark_drafter`,
-`dspark_config`, `dspark_worker`, `ops/attention/dspark_window`).
+the standalone DSpark drafter with its config reader, worker policies, window attention and fused row-parallel
+projections (`ops/spec/dspark_drafter`, `dspark_config`, `dspark_worker`, `ops/attention/dspark_window`,
+`ops/spec/dspark_push_add_rmsnorm`).
 
 **Code layout.** `modeling.py` holds the whole model: the KDA layer, the MLA attention, the MoE, the decoder layer,
 the text model and causal LM, the DFlash2 drafter and its workers (`K31DFlashWorker` over the engine's `DFlashWorker`,
@@ -128,6 +132,19 @@ Q / K norm and rotation in FP32, each rank's FP32 attention over its pages in on
 (`kernels/attention/dspark_helix_window_partial`, compiled at load; `TRTLLM_K31_DSPARK_HELIX_WINDOW_KERNEL=0` keeps
 the chain of torch kernels), and the ranks' partials exchanged by head shard and merged as the MLA layers' are
 (`ops/attention/dspark_window`). None of this target's GEMM plans serve the drafter.
+
+**Opt-in: fused drafter projections.** `TRTLLM_K31_DSPARK_TP_FUSIONS=1` (off unless set to 1) runs the DSpark drafter's
+row-parallel projections with their all-reduce and the norm after it in two kernel launches each
+(`ops/spec/dspark_push_add_rmsnorm`: a push GEMM into the group's MNNVL workspace and a finish kernel). `o_proj`
+and the MLP down projection: two launches instead of the three of the projection, its all-reduce and the fused add
+and norm. `fc` with `hidden_norm`: the whole projection and its norm are two launches and no all-reduce; with the
+switch each rank projects its eighth of the feature columns and the group's all-reduce applies the norm, which is
+still two launches, with a collective that the whole `fc` does not have and a copy of the rank's columns kept
+beside the whole weight (64 MB per rank). Its outputs differ from the launches it replaces. The kernels compile at
+load, which also decides the row counts that are fused (up to 192 rows that the push GEMM has a tactic for); a step
+is fused by its row count alone, the same on every rank, and any other call runs as without the switch. The
+kernels a step runs follow its row count, so with the switch on a request's draft depends on how many rows share
+its step.
 
 **Opt-in: MXFP8 KDA projections.** `TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs the KDA
 [q | k | v | g] GEMM of decode and verify steps of up to that many projection rows on an MXFP8 copy of the weight,
@@ -427,6 +444,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config impo
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
     K31DSparkDraftModel,
     dspark_norm_rope_kernel_enabled,
+    dspark_tp_fusions_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_worker import (
     K31DSparkWorkerMixin,
@@ -5435,6 +5453,9 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             helix_fused_norm_rope=dspark_norm_rope_kernel_enabled(),
             # The rows that decode reads on each rank, planned in one kernel launch.
             helix_plan_kernel=dspark_helix_plan_kernel_enabled(),
+            # o_proj, the MLP down projection and fc (split over the ranks) with their all-reduce and the norm after
+            # it in two kernel launches each; off unless TRTLLM_K31_DSPARK_TP_FUSIONS=1.
+            tp_fusions=dspark_tp_fusions_enabled(),
         )
         vocab_size = text_config_of(model_config.pretrained_config).vocab_size
         if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:

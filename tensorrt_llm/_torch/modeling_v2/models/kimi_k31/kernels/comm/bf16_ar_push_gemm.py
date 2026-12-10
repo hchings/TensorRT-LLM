@@ -1250,6 +1250,39 @@ def can_push(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return tactic_for(x.shape[0], weight.shape[0], weight.shape[1]) is not None
 
 
+def compile_bf16_gemm_ar_push(
+    m: int,
+    n: int,
+    k: int,
+    world: int,
+    device: torch.device,
+    *,
+    one_shot: bool,
+    use_pdl: bool = True,
+    tokens_row_stride: Optional[int] = None,
+) -> Optional[tuple]:
+    """Compile, without a launch, the kernel :func:`run_bf16_gemm_ar_push` launches for ``m`` rows of an ``[n, k]``
+    weight on a group of ``world`` ranks, so that a load can compile what its steps launch. ``tokens_row_stride`` is
+    the row stride of a K-major slice ``x`` (``k`` for a contiguous one, the default). Returns the variant compiled
+    (calls of other row counts that give the same variant launch the same kernel), or None where no tactic serves
+    the shape."""
+    tactic = tactic_for(m, n, k)
+    if tactic is None or not 1 <= m <= MAX_M:
+        return None
+    variant = (
+        tactic,
+        n,
+        k,
+        tokens_row_stride or k,
+        world,
+        bool(one_shot),
+        bool(use_pdl),
+        device.index,
+    )
+    _compiled(*variant)
+    return variant
+
+
 def run_bf16_gemm_ar_push(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1324,4 +1357,11 @@ def _run_bf16_projection(x, weight, out, workspace, one_shot, use_pdl, fused_att
     )
 
 
-__all__ = ["MAX_M", "can_push", "run_bf16_gemm_ar_push", "run_bf16_gemm_local", "tactic_for"]
+__all__ = [
+    "MAX_M",
+    "can_push",
+    "compile_bf16_gemm_ar_push",
+    "run_bf16_gemm_ar_push",
+    "run_bf16_gemm_local",
+    "tactic_for",
+]
