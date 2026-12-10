@@ -84,7 +84,11 @@ class IndexerTopkDecodeGvr(OpWrapper):
     [rows, indexer_max_seq_len] (row stride rounded to whole splits), kv_lens the generation
     requests' kv_lens_cuda_runtime (int32, uncompressed key counts), indices the top-k buffer
     rows, next_n the uniform verify width, max_seq_len the indexer's max_seq_len (a capture-stable
-    envelope). Uniform next_n only: ragged verify rows (row_kv_lens) keep the radix. The
+    envelope). Uniform next_n only: ragged verify rows (row_kv_lens) keep the radix. The Helix
+    key-sharded decode Top-K (ops/attention/helix.py) also calls it where the deployment opts in,
+    for the local Top-512 of a small step with a long request: logits the merge workspace's rows
+    [rows, local_width], kv_lens the rank's own key counts, next_n 1, one launcher per row count,
+    compiled when the workspace is built. The
     selected set equals the radix's on rows without a tie at the K-th score; with ties the
     radix's pick is atomic-order dependent and this one takes the smallest columns. The kernels
     are the family's deterministic GVR (kernels/attention/gvr_topk_decode*):

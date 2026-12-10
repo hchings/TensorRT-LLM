@@ -5,6 +5,8 @@
 Under helix CP each rank scores only its own pages of every sequence, so its rows are about
 ``1 / cp`` of the context; the radix kernel is fast on such rows and its tie order does not matter
 to the key-shard merge, whose certificate compares scores only. The engine op is called as it is.
+Its time follows the keys a row reads: where the deployment opts in, a small step with a long
+request takes the deterministic GVR instead (``helix._helix_key_shard_top_k``).
 """
 
 from __future__ import annotations

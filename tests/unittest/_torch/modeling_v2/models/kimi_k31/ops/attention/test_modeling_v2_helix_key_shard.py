@@ -10,7 +10,10 @@ the engine indexer's ``_fill_decode_topk`` call.
 Its rows and kept counts must equal the merge entry's reference over every rank's exact local logits, bit for bit:
 on a plain decode step and on verify windows, behind a context request's rows, with requests shorter than the
 Top-K and requests some ranks hold no key of, and with short requests only (three of the four ranks then hold no
-key at all). A second step runs through the same workspace.
+key at all). A second step runs through the same workspace. The same holds in a deployment that opts in to the GVR
+local Top-K, over a workspace whose rows can hold a long request and with the steps run as a decode graph captured
+for long requests runs them: a step of up to 12 rows then takes its local Top-K on the deterministic GVR, a larger
+one on the radix kernel.
 
 Over FP4 index keys (``sparse_attention_config.indexer_k_dtype: fp4``) the same steps score with the engine's CuTe
 DSL FP4 paged logits, written into the merge workspace: the workspace's logits must equal, bit for bit, the logits
@@ -44,6 +47,13 @@ TOP_K = 2048
 _LENS = (9000, 300, 66, 40, 9)
 #: Short requests only, each on one page: rank 0 holds every key, the other ranks none.
 _SHORT_LENS = (40, 9, 30)
+#: Two requests, so that a verify window of 5 rows is a step of 10: on every rank one has more keys than the local
+#: Top-K keeps and the other fewer.
+_TWO_LENS = (9000, 300)
+#: The largest step, in rows, whose local Top-K can run on the GVR (``helix._KEY_SHARD_GVR_MAX_ROWS``).
+_GVR_ROWS = 12
+#: Pages of a sequence on a rank whose workspace rows can hold a long request (``helix._KEY_SHARD_GVR_MIN_KEYS``).
+_LONG_BLOCKS = 320
 #: Rows of the context request ahead of the generation rows.
 _CTX_ROWS = 3
 #: The widest verify window of the server (1 + max draft), which sizes the workspace.
@@ -158,8 +168,12 @@ def _fp4_paged_cache(codes, exps, gen: torch.Generator):
     return base.cuda().view(total, PAGE, 1, half + 4), table.cuda()
 
 
-def _rank_step(lens: tuple, next_n: int, seed: int, fp4: bool = False) -> dict:
-    """One rank's two steps of a cell; runs inside an MPI pool worker. ``fp4``: over FP4 index keys."""
+def _rank_step(
+    lens: tuple, next_n: int, seed: int, fp4: bool = False, long_graph: bool = False
+) -> dict:
+    """One rank's two steps of a cell; runs inside an MPI pool worker. ``fp4``: over FP4 index keys.
+    ``long_graph``: over a workspace whose rows can hold a long request, as a decode graph captured for long
+    requests runs the steps."""
     import tensorrt_llm
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import helix
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (
@@ -239,11 +253,13 @@ def _rank_step(lens: tuple, next_n: int, seed: int, fp4: bool = False) -> dict:
             enable_helix=True,
             kv_cache_manager=SimpleNamespace(
                 get_indexer_k_cache_buffers=lambda layer: cache,
-                max_blocks_per_seq=40,
+                max_blocks_per_seq=_LONG_BLOCKS if long_graph else 40,
                 max_draft_len=_MAX_NEXT_N - 1,
                 max_total_draft_tokens=_MAX_NEXT_N - 1,
             ),
             use_cute_dsl_paged_mqa_logits=True,
+            # The local Top-K kernel the step's decode graph was captured with: 1 the GVR, None no graph.
+            decode_graph_variant=lambda name: 1 if long_graph else None,
             max_num_sequences=num_gen,
             _draft_sizing_cap=0,
             _indexer_compress_ratio=1,
@@ -362,3 +378,73 @@ def test_key_shard_top_k_over_fp4_index_keys(mpi_pool_executor, next_n, lens):
     )
     for r in results:
         assert not r["fails"], r
+
+
+def _rank_step_counting_kernels(lens: tuple, next_n: int, seed: int, fp4: bool = False) -> dict:
+    """:func:`_rank_step` as a decode graph of long requests, with this rank's local Top-K launches counted by
+    kernel; runs inside an MPI pool worker. ``fp4``: over FP4 index keys."""
+    import os
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import helix
+
+    launches = {"gvr": 0, "radix": 0}
+    kernels = dict(gvr=helix.indexer_topk_decode_gvr, radix=helix.rubin_topk_decode_cute)
+
+    def counted(name):
+        def launch(*args):
+            launches[name] += 1
+            return kernels[name](*args)
+
+        return launch
+
+    # The deployment opts in to the GVR local Top-K, which is off by default.
+    before = os.environ.get(helix._ENV_KEY_SHARD_GVR)
+    os.environ[helix._ENV_KEY_SHARD_GVR] = "1"
+    helix._helix_key_shard_gvr_enabled.cache_clear()
+    try:
+        # Not counted: the first step of a deployment builds the rank's workspace, which compiles the GVR's
+        # launch shapes with launches of its own.
+        _rank_step(lens, next_n, seed, fp4, long_graph=True)
+        helix.indexer_topk_decode_gvr = counted("gvr")
+        helix.rubin_topk_decode_cute = counted("radix")
+        result = _rank_step(lens, next_n, seed, fp4, long_graph=True)
+    finally:
+        helix.indexer_topk_decode_gvr, helix.rubin_topk_decode_cute = (
+            kernels["gvr"],
+            kernels["radix"],
+        )
+        if before is None:
+            del os.environ[helix._ENV_KEY_SHARD_GVR]
+        else:
+            os.environ[helix._ENV_KEY_SHARD_GVR] = before
+        helix._helix_key_shard_gvr_enabled.cache_clear()
+    return dict(result, launches=launches, gvr_device=helix.gvr_topk_device(result["rank"]))
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+@pytest.mark.parametrize(
+    "next_n, fp4",
+    [(1, False), (5, False), (_MAX_NEXT_N, False), (5, True)],
+    ids=["1", "5", str(_MAX_NEXT_N), "5-fp4"],
+)
+def test_key_shard_top_k_with_the_gvr_local_top_k(mpi_pool_executor, next_n, fp4):
+    """Steps of 2, 10 and 16 rows: the first two take their local Top-K on the deterministic GVR where the family
+    takes that kernel (sm_103), the last one on the radix kernel, and each writes the reference's rows. The
+    step of 10 rows also runs over FP4 index keys: the FP4 logits fill the workspace and the GVR selects
+    from them."""
+    results = run_per_rank(
+        mpi_pool_executor,
+        _rank_step_counting_kernels,
+        _TWO_LENS,
+        next_n,
+        2000 + next_n,
+        fp4,
+        world=WORLD,
+    )
+    rows = len(_TWO_LENS) * next_n
+    for r in results:
+        assert not r["fails"], r
+        kernel = "gvr" if rows <= _GVR_ROWS and r["gvr_device"] else "radix"
+        # Two steps, one local Top-K launch each.
+        assert r["launches"] == {"gvr": 0, "radix": 0, kernel: 2}, r
