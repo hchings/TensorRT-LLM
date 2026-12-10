@@ -5,7 +5,8 @@ Helix pieces (``helix.py``: ``K31HelixDSAMetadata``, the decode Top-K, the atten
 
 CPU: the rank-local lengths under Helix, in the indexer K-cache table and in every length-taking preparation step;
 the token-sparse view; the decode Top-K's Helix bounds and CP merge; which deployments and steps the key-sharded
-decode Top-K serves; the attention call that takes a sparse prediction made ahead of it.
+decode Top-K serves; the family calls and the decode Top-K hook on the engine indexer over FP8 and FP4 index keys;
+the attention call that takes a sparse prediction made ahead of it.
 """
 
 from types import SimpleNamespace
@@ -312,6 +313,9 @@ def test_key_shard_serves_even_generation_rows_of_its_deployment():
     # A plain decode step: one row per request, no per-token bounds.
     plain = _key_shard_decided(num_tokens=8, _helix_spec_tokens_valid=False)
     assert plain.helix_key_shard_next_n == 1
+    # FP4 index keys: the same deployments and steps.
+    fp4 = _key_shard_decided(use_fp4=True)
+    assert fp4._helix_key_shard_served and fp4.helix_key_shard_next_n == 6
 
 
 @cpu_only
@@ -323,7 +327,6 @@ def test_key_shard_serves_even_generation_rows_of_its_deployment():
         dict(tp_size=2),
         dict(enable_attention_dp=True),
         dict(cp_config={}),  # the CP exchange over NCCL, the default
-        dict(use_fp4=True),
         dict(use_cute_dsl_paged_mqa_logits=False),
         dict(_indexer_compress_ratio=4),
         dict(_tokens_per_block=32),

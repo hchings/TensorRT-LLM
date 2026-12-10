@@ -41,15 +41,15 @@ row per token and layer. ``TRTLLM_K31_DSPARK_CONTEXT_ROWS=1`` makes a disaggrega
 runs the general or the Helix target. Routing refuses the switch on a context server of the other perf targets.
 Generation and aggregated servers ignore it. ``kimi_k31_pro_mxfp4__sm_103__helix8`` takes Helix
 context parallelism over CP 8 (TP 1, no attention DP) with the MoE splits in ``_SM103_HELIX8_LAYOUTS`` (MoE
-TP8 x EP1, TP4 x EP2, TP2 x EP4), a drafter (DFlash2 or standalone DSpark) and FP8 index keys, on a disaggregated
-generation server (a cache transceiver, no block reuse) whose GPUs have MNNVL multicast memory (the MoE front and
-tail allocate multicast workspaces at load): the ``tep`` target's layers on the repurposed TP x CP group with the
-general target's Helix MLA attention and drafter, DSpark on the family's drafter as the general target runs it
-(``_dspark_mismatch``). Every other admitted MXFP4 deployment (Helix with the EP-only MoE split, without a drafter
-or with FP4 index keys, or one on GPUs without multicast memory included; the engine refuses an aggregated Helix
-server with sparse attention, and Helix with block reuse has no target at all, the general one refuses it too),
-every sm_107 MXFP4 one and every one with BF16 latents runs the general target, DSpark there on the family's
-drafter (``ops/spec/dspark_drafter``, ``_dspark_mismatch``).
+TP8 x EP1, TP4 x EP2, TP2 x EP4), a drafter (DFlash2 or standalone DSpark) and FP8 or FP4 index keys, on a
+disaggregated generation server (a cache transceiver, no block reuse) whose GPUs have MNNVL multicast memory (the MoE
+front and tail allocate multicast workspaces at load): the ``tep`` target's layers on the repurposed TP x CP group with
+the general target's Helix MLA attention and drafter, DSpark on the family's drafter as the general target runs it
+(``_dspark_mismatch``). Every other admitted MXFP4 deployment (Helix with the EP-only MoE split or without a drafter,
+or one on GPUs without multicast memory included; the engine refuses an aggregated Helix server with sparse attention,
+and Helix with block reuse has no target at all, the general one refuses it too), every sm_107
+MXFP4 one and every one with BF16 latents runs the general target, DSpark there on the family's drafter
+(``ops/spec/dspark_drafter``, ``_dspark_mismatch``).
 
 The ModelOpt NVFP4 export (routed experts NVFP4, shared experts and KDA projections MXFP8, the rest
 BF16; ``config.modelopt_nvfp4_mismatch``) runs on sm_103 and sm_107:
@@ -1447,7 +1447,8 @@ def _helix8_perf_mismatch(
     """Why a deployment does not take the Helix perf target, or None when it does.
 
     The deployment is Helix CP 8 (over TP 1 without attention DP) with a MoE TP split, a drafter (DFlash2 or
-    standalone DSpark) and FP8 index keys, served as a disaggregated generation server on GPUs with multicast memory.
+    standalone DSpark) and FP8 or FP4 index keys, served as a disaggregated generation server on GPUs with
+    multicast memory.
     """
     if not mapping.has_cp_helix():
         return "the mapping does not use Helix"
@@ -1457,8 +1458,8 @@ def _helix8_perf_mismatch(
         spec_config.spec_dec_mode.is_dflash() or spec_config.spec_dec_mode.is_dspark()
     ):
         return "helix8 serves speculative decoding with DFlash2 or standalone DSpark"
-    if index_k != "fp8":
-        return "helix8 serves FP8 index keys"
+    if index_k not in ("fp8", "fp4"):
+        return "helix8 serves FP8 or FP4 index keys"
     if (mismatch := _helix8_mismatch(llm_args)) is not None:
         return mismatch
     if llm_args.allreduce_strategy not in (None, "AUTO", "MNNVL"):
@@ -2121,9 +2122,10 @@ def route(
     ):
         raise NoTarget(mismatch)
     # The Helix perf target: Helix CP 8 (over TP 1 without attention DP: _mapping_mismatch admits no other Helix
-    # shape) with a MoE TP split, a drafter (DFlash2, or standalone DSpark on the family's drafter) and FP8 index
-    # keys, as a disaggregated generation server without block reuse (the deployment its accuracy waiver names: the
-    # NVFP4 helix8 target's rule) on GPUs with multicast memory. Any other Helix deployment keeps the general target.
+    # shape) with a MoE TP split, a drafter (DFlash2, or standalone DSpark on the family's drafter) and FP8 or FP4
+    # index keys, as a disaggregated generation server without block reuse (the deployment its accuracy waiver names:
+    # the NVFP4 helix8 target's rule) on GPUs with multicast memory. Any other Helix deployment keeps the general
+    # target.
     helix8_mismatch = _helix8_perf_mismatch(
         model_config.mapping, layout, spec_config, index_k, llm_args
     )

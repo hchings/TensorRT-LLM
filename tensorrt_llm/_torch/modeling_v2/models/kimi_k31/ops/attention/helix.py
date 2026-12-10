@@ -50,6 +50,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_attention import (
     _write_identity_rope_values,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_indexer import K31Indexer
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_key_shard import (
+    _fp4_max_n_tile,
+    _fp4_paged_mqa_logits_into,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata import (
     HelixDSAMetadataMixin,
 )
@@ -1053,10 +1058,23 @@ def _take_family_indexer_calls(indexer) -> None:
     The family ops call ``pre_indexer_proj(qr, hidden_states)`` for the intermediates ``[q_fp8, k_fp8, k_scale,
     weights]`` and pass those to ``forward_from_projected``. The engine's also take the token positions, which a
     position-free indexer (K3.1's, ``index_rope_dim`` 0) does not read, and carry the query scale that only FP4 index
-    keys read (K3.1's are FP8).
+    keys read. With FP4 index keys the family ops carry it too (``[q_fp4, k_fp4, k_scale, weights, q_scale]``), and
+    their fused prologue (``dsa_graph_ops._fused_index_prologue``) calls the family indexer's
+    ``run_fp4_decode_prologue``, whose one launch reads the interface the engine's indexer has.
     """
     project = indexer.pre_indexer_proj
     predict = indexer.forward_from_projected
+
+    if indexer.use_fp4:
+
+        def pre_indexer_proj(qr, hidden_states):
+            return project(qr, hidden_states, None)
+
+        indexer.pre_indexer_proj = pre_indexer_proj
+        indexer.run_fp4_decode_prologue = functools.partial(
+            K31Indexer.run_fp4_decode_prologue, indexer
+        )
+        return
 
     def pre_indexer_proj(qr, hidden_states):
         q_fp8, k_fp8, k_scale, weights, _ = project(qr, hidden_states, None)
@@ -1089,17 +1107,26 @@ def _take_helix_decode_top_k(indexer) -> None:
     Where the deployment and the step allow it (``K31HelixDSAMetadata.helix_key_shard_next_n``), the key-sharded merge
     fills the generation rows ahead of that path, through the indexer's ``_fill_decode_topk``
     (:func:`_helix_key_shard_top_k`): the same rows, with no all-gather. It scores a request's rows as one tile of the
-    CuTe DSL paged logits (query rows x index heads, at most ``MAX_N_TILE``), so it takes steps of up to
-    ``MAX_N_TILE // n_heads`` rows per request, a boundary fixed here.
+    CuTe DSL paged logits (query rows x index heads, at most ``MAX_N_TILE`` over FP8 index keys and the FP4 kernel's
+    widest tile over FP4 ones), so it takes steps of up to that many rows per request, a boundary fixed here. The
+    engine's hook carries no query scale, which the FP4 logits read: ``forward_from_projected`` keeps the call's.
     """
     top_k = indexer.top_k
     select = top_k.forward
     predict = indexer.forward_from_projected
     dsl_logits = indexer.use_cute_dsl_paged_mqa_logits
-    call = {"metadata": None}
-    indexer._fill_decode_topk = functools.partial(
-        _helix_key_shard_top_k, indexer, MAX_N_TILE // indexer.n_heads
+    call = {"metadata": None, "q_scale": None}
+    max_n_tile = _fp4_max_n_tile() if indexer.use_fp4 else MAX_N_TILE
+    key_shard_top_k = functools.partial(
+        _helix_key_shard_top_k, indexer, max_n_tile // indexer.n_heads
     )
+
+    def fill_decode_topk(metadata, q, weights, topk_indices_buffer, token_offset, num_gen_tokens):
+        return key_shard_top_k(
+            metadata, q, weights, topk_indices_buffer, token_offset, num_gen_tokens, call["q_scale"]
+        )
+
+    indexer._fill_decode_topk = fill_decode_topk if indexer.use_fp4 else key_shard_top_k
 
     def forward_from_projected(metadata, hidden_states, indexer_intermediates, is_generation=None):
         num_gen_tokens = metadata.num_tokens - metadata.num_ctx_tokens
@@ -1107,10 +1134,16 @@ def _take_helix_decode_top_k(indexer) -> None:
             dsl_logits and metadata.helix_spec_row_kv_lens(num_gen_tokens) is None
         )
         call["metadata"] = metadata
+        if indexer.use_fp4:
+            # The generation rows' query scales, as the hook's rows are counted (from its ``token_offset``).
+            q_scale = indexer_intermediates[4]
+            call["q_scale"] = (
+                q_scale if is_generation is None else q_scale[metadata.num_ctx_tokens :]
+            )
         try:
             return predict(metadata, hidden_states, indexer_intermediates, is_generation)
         finally:
-            call["metadata"] = None
+            call["metadata"] = call["q_scale"] = None
             indexer.use_cute_dsl_paged_mqa_logits = dsl_logits
 
     top_k.forward = functools.partial(_helix_decode_top_k, select, call)
@@ -1183,8 +1216,9 @@ def _helix_key_shard_served(metadata) -> bool:
 
     It needs what the merge and its workspace assume: Helix over a power-of-two CP group with tp 1 and no attention
     DP (the CP group is then one TP group of the repurposed mapping), the CP exchange over MNNVL (the workspace is
-    symmetric memory over the same group), FP8 uncompressed index keys on 64-token pages, and the CuTe DSL paged
-    logits. None of this differs between CP ranks. A deployment without it keeps the all-gather merge on every step.
+    symmetric memory over the same group), uncompressed index keys (FP8 or FP4) on 64-token pages, and the CuTe DSL
+    paged logits. None of this differs between CP ranks. A deployment without it keeps the all-gather merge on every
+    step.
     """
     if not metadata.enable_helix or metadata.kv_cache_manager is None:
         return False
@@ -1196,7 +1230,6 @@ def _helix_key_shard_served(metadata) -> bool:
         and not mapping.enable_attention_dp
         and not mapping.cp_config.get("use_nccl_for_alltoall", True)
         and metadata.use_cute_dsl_paged_mqa_logits
-        and not getattr(metadata.kv_cache_manager, "use_fp4", False)
         and metadata._indexer_compress_ratio <= 1
         and metadata._tokens_per_block == KEY_SHARD_TOKENS_PER_BLOCK
     )
@@ -1273,10 +1306,14 @@ def _helix_key_shard_top_k(
     topk_indices_buffer: torch.Tensor,
     token_offset: int,
     num_gen_tokens: int,
+    q_scale: Optional[torch.Tensor] = None,
 ) -> bool:
     """The engine indexer's ``_fill_decode_topk`` under Helix: fill the generation rows of ``topk_indices_buffer``
     with this rank's share of each row's global Top-K by the key-sharded merge, and return True; or return False,
     and the decode branch fills them (:func:`_helix_decode_top_k`).
+
+    ``q_scale``: the queries' scales over FP4 index keys (``q_fp8`` then holds the packed FP4 queries), rows as
+    ``q_fp8``'s; None over FP8 index keys.
 
     Four launches and no all-gather: this rank's logits over its own pages, written into the merge workspace, one
     tile per request (the verify rows of a request read its keys once); each row's local Top-``local_k`` within its
@@ -1304,18 +1341,38 @@ def _helix_key_shard_top_k(
     context_lens = metadata.gen_indexer_kv_lens_cuda_runtime
     bounds = metadata.helix_spec_row_kv_lens(num_gen_tokens)
     row_lens = context_lens if bounds is None else bounds
-    logits = cute_dsl_fp8_paged_mqa_logits(
-        q_fp8[rows].view(num_gen, next_n, *q_fp8.shape[1:]),
-        metadata.kv_cache_manager.get_indexer_k_cache_buffers(indexer.layer_idx),
-        weights[rows],
-        context_lens,
-        metadata.indexer_k_cache_block_offsets[metadata.num_contexts : metadata.num_seqs],
-        metadata.scheduler_metadata_buffer,
-        ws.local_width,
-        1,
-        None,
-        ws.local_logits[:num_gen_tokens],
-    )
+    q = q_fp8[rows].view(num_gen, next_n, *q_fp8.shape[1:])
+    k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(indexer.layer_idx)
+    block_table = metadata.indexer_k_cache_block_offsets[metadata.num_contexts : metadata.num_seqs]
+    logits = ws.local_logits[:num_gen_tokens]
+    if q_scale is None:
+        cute_dsl_fp8_paged_mqa_logits(
+            q,
+            k_cache,
+            weights[rows],
+            context_lens,
+            block_table,
+            metadata.scheduler_metadata_buffer,
+            ws.local_width,
+            1,
+            None,
+            logits,
+        )
+    else:
+        # FP4 index keys: the engine's CuTe DSL FP4 paged logits, written into the workspace as the FP8 ones are.
+        _fp4_paged_mqa_logits_into(
+            q,
+            q_scale[rows].view(num_gen, next_n, q.shape[2]),
+            k_cache,
+            weights[rows],
+            context_lens,
+            block_table,
+            metadata.scheduler_metadata_buffer,
+            ws.local_width,
+            1,
+            None,
+            logits,
+        )
     local = ws.local_topk[:num_gen_tokens]
     rubin_topk_decode_cute(logits, row_lens, local, ws.local_k, 1)
     rubin_dsa_key_shard_pack(local, row_lens, ws)

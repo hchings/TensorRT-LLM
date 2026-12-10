@@ -12,6 +12,11 @@ on a plain decode step and on verify windows, behind a context request's rows, w
 Top-K and requests some ranks hold no key of, and with short requests only (three of the four ranks then hold no
 key at all). A second step runs through the same workspace.
 
+Over FP4 index keys (``sparse_attention_config.indexer_k_dtype: fp4``) the same steps score with the engine's CuTe
+DSL FP4 paged logits, written into the merge workspace: the workspace's logits must equal, bit for bit, the logits
+of the engine's FP4 op that the all-gather path calls on the same inputs (and the exact values), and the rows and
+kept counts the merge entry's reference. A window wider than the FP4 logits tile is left to the all-gather path.
+
 MPI-spawning: under srun the pool hangs, so run it under ``mpirun -n 1`` without the Slurm/PMIx environment.
 """
 
@@ -43,6 +48,11 @@ _SHORT_LENS = (40, 9, 30)
 _CTX_ROWS = 3
 #: The widest verify window of the server (1 + max draft), which sizes the workspace.
 _MAX_NEXT_N = 8
+#: The widest verify window the key-sharded Top-K takes over FP4 index keys: 7 rows x 32 heads fill the FP4 logits
+#: kernel's widest tile (224).
+_FP4_MAX_NEXT_N = 7
+#: The values of an FP4 (E2M1) code's low three bits; bit 3 is the sign.
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 pytestmark = on_ranks(WORLD, 103, 107, cutedsl=True)
 
 
@@ -57,6 +67,40 @@ def _group_step(lens: tuple, next_n: int, seed: int):
     q = torch.randint(-3, 4, (rows, HEADS, DIM), generator=gen).float()
     w = torch.randint(-3, 4, (rows, HEADS), generator=gen).float() / 16
     return keys, scales, q, w
+
+
+def _e2m1(codes: torch.Tensor) -> torch.Tensor:
+    """The values of FP4 codes (uint8, 0..15)."""
+    return torch.tensor(_E2M1)[(codes & 7).long()] * (1.0 - 2.0 * (codes >> 3).float())
+
+
+def _fp4_bytes(codes: torch.Tensor) -> torch.Tensor:
+    """FP4 codes ``[..., 128]`` packed two per byte ``[..., 64]``, the even element in the low nibble."""
+    return codes[..., 0::2] | (codes[..., 1::2] << 4)
+
+
+def _ue8m0(exponents: torch.Tensor) -> torch.Tensor:
+    """``2 ** exponents`` as the four UE8M0 bytes of a 128-wide row (one per 32 elements, here equal), one int32
+    per row."""
+    one = (exponents + 127).to(torch.uint8)
+    return one.unsqueeze(-1).expand(*one.shape, 4).contiguous().view(torch.int32).squeeze(-1)
+
+
+def _fp4_group_step(lens: tuple, next_n: int, seed: int):
+    """``_group_step`` over FP4 index keys: every code of the codebook, a power-of-two scale per key and per query
+    head, and weights in sixteenths, so every logit is again an exact fp32 value. Also returns the codes and the
+    scale exponents: of each request's keys, and of the queries."""
+    gen = torch.Generator().manual_seed(seed)
+    key_codes = [torch.randint(0, 16, (n, DIM), generator=gen).to(torch.uint8) for n in lens]
+    key_exps = [torch.randint(-6, 2, (n,), generator=gen) for n in lens]
+    rows = len(lens) * next_n
+    q_codes = torch.randint(0, 16, (rows, HEADS, DIM), generator=gen).to(torch.uint8)
+    q_exps = torch.randint(-1, 1, (rows, HEADS), generator=gen)
+    w = torch.randint(-3, 4, (rows, HEADS), generator=gen).float() / 16
+    keys = [_e2m1(codes) for codes in key_codes]
+    scales = [torch.pow(2.0, exps.float()) for exps in key_exps]
+    q = _e2m1(q_codes) * torch.pow(2.0, q_exps.float()).unsqueeze(-1)
+    return keys, scales, q, w, (key_codes, key_exps, q_codes, q_exps)
 
 
 def _owned(length: int, rank: int) -> torch.Tensor:
@@ -90,8 +134,32 @@ def _paged_cache(keys, scales, gen: torch.Generator):
     return base.cuda().view(total, PAGE, 1, DIM + 4), table.cuda()
 
 
-def _rank_step(lens: tuple, next_n: int, seed: int) -> dict:
-    """One rank's two steps of a cell; runs inside an MPI pool worker."""
+def _fp4_paged_cache(codes, exps, gen: torch.Generator):
+    """``_paged_cache`` over FP4 index keys: ``[pages, 64, 1, 68]``, a page's 64 packed bytes per key ahead of its
+    4 scale bytes per key."""
+    half = DIM // 2
+    pages = [-(-c.shape[0] // PAGE) for c in codes]
+    total = sum(pages) + 4
+    base = torch.randint(0, 256, (total, PAGE * (half + 4)), generator=gen).to(torch.uint8)
+    perm = torch.randperm(total, generator=gen).tolist()
+    table = torch.zeros(len(codes), max(max(pages), 1), dtype=torch.int32)
+    used = 0
+    for b, (c, e) in enumerate(zip(codes, exps)):
+        for i in range(pages[b]):
+            page = perm[used]
+            used += 1
+            table[b, i] = page
+            chunk = slice(i * PAGE, min((i + 1) * PAGE, c.shape[0]))
+            count = chunk.stop - chunk.start
+            base[page, : count * half] = _fp4_bytes(c[chunk]).reshape(-1)
+            base[page, PAGE * half : PAGE * half + 4 * count] = (
+                _ue8m0(e[chunk]).contiguous().view(torch.uint8)
+            )
+    return base.cuda().view(total, PAGE, 1, half + 4), table.cuda()
+
+
+def _rank_step(lens: tuple, next_n: int, seed: int, fp4: bool = False) -> dict:
+    """One rank's two steps of a cell; runs inside an MPI pool worker. ``fp4``: over FP4 index keys."""
     import tensorrt_llm
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import helix
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (
@@ -114,9 +182,16 @@ def _rank_step(lens: tuple, next_n: int, seed: int) -> dict:
     num_gen, rows = len(lens), len(lens) * next_n
     indexer = SimpleNamespace(n_heads=HEADS, layer_idx=0)
     num_sms = torch.cuda.get_device_properties(rank).multi_processor_count
+    # The rows per request the hook takes, as ``_take_helix_decode_top_k`` fixes them.
+    max_next_n = (helix._fp4_max_n_tile() if fp4 else helix.MAX_N_TILE) // HEADS
     fails = []
     for step in range(2):
-        keys, scales, q, w = _group_step(lens, next_n, seed + step)
+        if fp4:
+            keys, scales, q, w, (key_codes, key_exps, q_codes, q_exps) = _fp4_group_step(
+                lens, next_n, seed + step
+            )
+        else:
+            keys, scales, q, w = _group_step(lens, next_n, seed + step)
         # What each rank holds of each request, and how much of it each row sees.
         owned = [[_owned(n, r) for n in lens] for r in range(WORLD)]
         seen = [n - next_n + t + 1 for n in lens for t in range(next_n)]
@@ -143,11 +218,18 @@ def _rank_step(lens: tuple, next_n: int, seed: int) -> dict:
 
         # This rank's step: its own keys in a paged cache, behind a context request's rows.
         gen = torch.Generator().manual_seed(seed + 100 * rank + step)
-        cache, table = _paged_cache(
-            [keys[b][owned[rank][b]] for b in range(num_gen)],
-            [scales[b][owned[rank][b]] for b in range(num_gen)],
-            gen,
-        )
+        if fp4:
+            cache, table = _fp4_paged_cache(
+                [key_codes[b][owned[rank][b]] for b in range(num_gen)],
+                [key_exps[b][owned[rank][b]] for b in range(num_gen)],
+                gen,
+            )
+        else:
+            cache, table = _paged_cache(
+                [keys[b][owned[rank][b]] for b in range(num_gen)],
+                [scales[b][owned[rank][b]] for b in range(num_gen)],
+                gen,
+            )
         table = torch.cat([torch.zeros_like(table[:1]), table])
         local_lens = torch.tensor([o.numel() for o in owned[rank]], dtype=torch.int32).cuda()
         row_lens = torch.full((1 + rows,), -7, dtype=torch.int32, device="cuda")
@@ -182,8 +264,16 @@ def _rank_step(lens: tuple, next_n: int, seed: int) -> dict:
                 local_lens.view(-1, 1), PAGE, num_sms
             ),
         )
-        pad_q = torch.randint(-3, 4, (_CTX_ROWS, HEADS, DIM), generator=gen).float()
-        q8 = torch.cat([pad_q, q]).to(torch.float8_e4m3fn).cuda()
+        q_scale = None
+        if fp4:
+            # The packed FP4 queries and their scales, behind the context rows'.
+            pad_q = torch.randint(0, 16, (_CTX_ROWS, HEADS, DIM), generator=gen).to(torch.uint8)
+            q8 = _fp4_bytes(torch.cat([pad_q, q_codes])).view(torch.int8).cuda()
+            pad_exps = torch.zeros(_CTX_ROWS, HEADS, dtype=q_exps.dtype)
+            q_scale = _ue8m0(torch.cat([pad_exps, q_exps])).unsqueeze(-1).cuda()
+        else:
+            pad_q = torch.randint(-3, 4, (_CTX_ROWS, HEADS, DIM), generator=gen).float()
+            q8 = torch.cat([pad_q, q]).to(torch.float8_e4m3fn).cuda()
         weights = torch.cat([torch.ones(_CTX_ROWS, HEADS), w]).cuda()
         out = torch.full((_CTX_ROWS + rows, TOP_K), -7, dtype=torch.int32, device="cuda")
         # The metadata's two decisions: the deployment at init, the step on every KV-length refresh.
@@ -196,15 +286,21 @@ def _rank_step(lens: tuple, next_n: int, seed: int) -> dict:
         with torch.inference_mode():
             taken = helix._helix_key_shard_top_k(
                 indexer,
-                helix.MAX_N_TILE // HEADS,
+                max_next_n,
                 metadata,
                 q8,
                 weights,
                 out,
                 _CTX_ROWS,
                 rows,
+                q_scale,
             )
         torch.cuda.synchronize()
+        if next_n > max_next_n:
+            # A window wider than the logits tile: the hook leaves the rows to the engine's decode branch.
+            if taken or not bool((out == -7).all()) or not bool((row_lens == -7).all()):
+                fails.append((step, "took or wrote a window wider than the logits tile"))
+            continue
         ws = helix._helix_key_shard(metadata, TOP_K).ws
         # A server's ranks meet again at the Helix exchange of the layer's attention outputs before any of them
         # scores the next layer; here they meet on the host.
@@ -218,6 +314,28 @@ def _rank_step(lens: tuple, next_n: int, seed: int) -> dict:
             fails.append((step, "counts"))
         if not bool((out[:_CTX_ROWS] == -7).all()) or int(row_lens[0]) != -7:
             fails.append((step, "wrote outside the generation rows"))
+        if fp4:
+            # The logits of the engine's FP4 op, which the all-gather path scores with, on the same inputs.
+            # `torch.ops` is a module subclass cloudpickle cannot pickle with this module's functions; reach it
+            # by name.
+            with torch.inference_mode():
+                general = getattr(torch, "ops").trtllm.cute_dsl_fp4_paged_mqa_logits(
+                    q8[_CTX_ROWS:].view(torch.uint8).view(num_gen, next_n, HEADS, DIM // 2),
+                    q_scale[_CTX_ROWS:].view(num_gen, next_n, HEADS),
+                    cache,
+                    weights[_CTX_ROWS:],
+                    local_lens,
+                    table[1:],
+                    metadata.scheduler_metadata_buffer,
+                    ws.local_width,
+                )
+            # Each row's keys within its bound on this rank.
+            columns = torch.arange(width, device="cuda")[None, :] < my_bounds[:, None]
+            scored = ws.local_logits[:rows, :width][columns]
+            if not torch.equal(scored, general[:, :width][columns]):
+                fails.append((step, "logits differ from the engine's FP4 paged logits"))
+            if not torch.equal(scored.cpu(), local_logits[rank][columns.cpu()]):
+                fails.append((step, "logits differ from the exact values"))
     return dict(rank=rank, fails=fails)
 
 
@@ -228,5 +346,19 @@ def _rank_step(lens: tuple, next_n: int, seed: int) -> dict:
 def test_key_shard_top_k_over_four_cp_ranks(mpi_pool_executor, next_n, lens):
     """A plain decode step (one row per request), a verify window of 5 rows and the widest one of 8."""
     results = run_per_rank(mpi_pool_executor, _rank_step, lens, next_n, 1000 + next_n, world=WORLD)
+    for r in results:
+        assert not r["fails"], r
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+@pytest.mark.parametrize("lens", [_LENS, _SHORT_LENS], ids=["long and short", "short only"])
+@pytest.mark.parametrize("next_n", [1, 5, _FP4_MAX_NEXT_N, _MAX_NEXT_N])
+def test_key_shard_top_k_over_fp4_index_keys(mpi_pool_executor, next_n, lens):
+    """The same steps over FP4 index keys: a plain decode step, a verify window of 5 rows, the widest one the FP4
+    logits tile holds (7), and one row more, which the hook leaves to the all-gather path."""
+    results = run_per_rank(
+        mpi_pool_executor, _rank_step, lens, next_n, 2000 + next_n, True, world=WORLD
+    )
     for r in results:
         assert not r["fails"], r
