@@ -8,7 +8,8 @@ owns ``heads / W`` heads for the output projection. :data:`helix_value_exchange`
 ``kernels/attention/helix_value``: it pushes the rank's partials and softmax statistics into the owners' receive
 buffers and merges, up-projects and gates what the group pushed for its own heads. The receive buffers are MNNVL
 memory every rank of the group maps (:func:`helix_value_workspace`); a target asks :func:`helix_value_rows` which
-steps of its deployment the exchange serves.
+steps of its deployment the exchange serves, and :func:`helix_value_group_rows` whether the ranks of its group hold
+one row limit.
 """
 
 from __future__ import annotations
@@ -33,8 +34,9 @@ V_HEAD_DIM = 128
 #: MNNVL allocation granularity of the group's receive buffers.
 _MNNVL_GRANULARITY = 1 << 21
 
-#: The workspaces of this process's models: (weak reference to a model's Helix mapping, its workspaces by head
-#: count; ``None`` where the group's setup failed).
+#: What this process's models hold of their groups: (weak reference to a model's Helix mapping, its workspace by
+#: head count, ``None`` where the group's setup failed, and the row limits of the group's ranks by
+#: ``(head count, this rank's row limit)``).
 _WORKSPACES: list = []
 
 
@@ -166,7 +168,9 @@ def helix_value_rows(mapping, heads: int, max_rows: int) -> int:
 
     It takes it under Helix with every head on every rank (TP 1) over a power-of-two CP group, with the CP
     exchange over MNNVL (the workspace is symmetric memory over the same group) and no attention DP, on a GPU the
-    kernel is built for with ``heads`` heads of the kernel's widths. None of this differs between the CP ranks.
+    kernel is built for with ``heads`` heads of the kernel's widths. The mapping and the head count are the
+    group's; ``max_rows`` is what this rank's caller passes, so a caller that takes it from a setting of its
+    process asks :func:`helix_value_group_rows` what the other ranks hold.
     """
     if _hv is None or max_rows <= 0 or not mapping.has_cp_helix() or not torch.cuda.is_available():
         return 0
@@ -186,9 +190,9 @@ def _device() -> torch.device:
 
 
 def _workspaces_of(mapping) -> dict:
-    """The workspaces of the model that holds ``mapping``, by head count. A model is the mapping object its layers
-    share, not the mapping's values: a second model with an equal mapping has its own workspaces, and a model's
-    workspaces go with it."""
+    """What the model that holds ``mapping`` holds of its group (``_WORKSPACES``): its workspaces by head count and
+    the row limits of the group's ranks. A model is the mapping object its layers share, not the mapping's values:
+    a second model with an equal mapping has its own workspaces, and a model's workspaces go with it."""
     _WORKSPACES[:] = [entry for entry in _WORKSPACES if entry[0]() is not None]
     for held, workspaces in _WORKSPACES:
         if held() is mapping:
@@ -196,6 +200,40 @@ def _workspaces_of(mapping) -> dict:
     workspaces: dict = {}
     _WORKSPACES.append((weakref.ref(mapping), workspaces))
     return workspaces
+
+
+def helix_value_group_rows(mapping, heads: int, rows: int) -> tuple:
+    """The row limits the ranks of ``mapping``'s CP group hold for the exchange, in rank order: what each rank
+    passes here as ``rows`` (its :func:`helix_value_rows`, above 0).
+
+    A rank whose peers launch the exchange for a step must launch it too: their merges wait for its rows, with no
+    timeout. The mapping is the group's, but a row limit taken from a setting is each rank's own, and ranks with
+    different limits would part at a step of the rows between them. A target with such a limit asks here before
+    its first exchange and refuses a group whose ranks differ.
+
+    Collective on first use: every rank of the group calls it at the same point of the same step, outside CUDA
+    graph capture, whatever the step's rows and the rank's own limit. The values are gathered over the communicator
+    of the group's workspace (:func:`helix_value_workspace`), as ``MnnvlMemory`` gathers the ranks' allocation
+    sizes. Later calls of the model with these ``heads`` and ``rows`` return what was gathered.
+    """
+    held = _workspaces_of(mapping)
+    key = (heads, rows)
+    if key not in held:
+        from tensorrt_llm._torch.distributed.ops import _get_mnnvl_workspace_comm
+        from tensorrt_llm._utils import mpi_disabled
+
+        assert mapping.tp_size == 1, "the exchange spans a CP group whose ranks hold every head"
+        # As for the workspace: the repurposed mapping's TP group is the CP group.
+        comm = _get_mnnvl_workspace_comm(mapping.repurpose_helix_cp_to_tp())
+        if mpi_disabled():
+            from tensorrt_llm._torch.distributed.mnnvl_memory import ProcessGroupComm
+
+            gathered = ProcessGroupComm(comm).allgather(rows)
+        else:
+            gathered = comm.allgather(rows)
+            comm.Free()
+        held[key] = tuple(int(value) for value in gathered)
+    return held[key]
 
 
 def helix_value_workspace(mapping, heads: int, rows: int, dedicated_pushers: bool):
@@ -285,6 +323,7 @@ __all__ = [
     "KV_LORA_RANK",
     "V_HEAD_DIM",
     "helix_value_exchange",
+    "helix_value_group_rows",
     "helix_value_rows",
     "helix_value_workspace",
 ]
