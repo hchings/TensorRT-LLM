@@ -29,6 +29,13 @@ the weights load). A target may also have the row-parallel projections (``o_proj
 ``fc`` split over the group) run with their all-reduce and the norm after it in two kernel launches each
 (``tp_fusions``: ``ops/spec/dspark_push_add_rmsnorm``, compiled when the weights load, which also decides the row
 counts that are fused).
+
+Two further options change the kernels of the drafter's projections, not their layout. A target may name row bounds
+(``mxfp8_max_rows``) up to which the large projections (``fc``, the context rows' ``[K | V]`` stack, the block
+decode's stacked ``[q | k | v]`` and MLP down projections, the draft head) run on MXFP8 copies of their weights
+through the family's MXFP8 projection (``ops/gemm/mxfp8_linear``), and may have each layer's MLP gate / up projection
+run with its SiLU-and-multiply in one kernel launch (``fused_gate_up_silu``: ``kernels/gemm/splitk_chunked``). The
+copies are made and the kernels compiled when the weights load.
 """
 
 from __future__ import annotations
@@ -36,12 +43,13 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import replace
-from typing import Dict, Optional
+from typing import Dict, NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
     flashinfer_fused_add_rmsnorm,
@@ -56,7 +64,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window
     helix_gqa_window_plan,
     helix_gqa_window_shard_attention,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.allreduce_module import mnnvl_group
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.allreduce_module import (
+    FUSION_NONE,
+    allreduce_module,
+    mnnvl_group,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.bf16_linear import (
     K31Linear,
     bf16_linear,
@@ -87,6 +99,31 @@ _CONTEXT_SLAB = 8192
 _UNUSED_WEIGHT_PREFIXES = ("confidence_head.", "confidence_proj.", "lm_head.", "embed_tokens.")
 #: The row counts of a projection that no fused form serves.
 _NO_ROWS = frozenset()
+#: The row counts the one-launch MLP gate / up kernel is asked a tactic for (its tactics serve a few rows only), and
+#: the widest ``[gate | up]`` projection it is set up for: a rank's shard of the rows, not the whole projection.
+_GATE_UP_SILU_MAX_ROWS = 64
+_GATE_UP_SILU_MAX_FEATURES = 4096
+
+
+class DSparkMxfp8Rows(NamedTuple):
+    """The largest call, in rows, that each of the drafter's large projections runs on an MXFP8 copy of its weight
+    (``mxfp8_max_rows`` of :class:`K31DSparkDraftModel`). 0 keeps the projection's BF16 call at every row count and
+    builds no copy. A bound is at most the rows the MXFP8 projection's few-row kernels serve
+    (``ops/gemm/mxfp8_linear.MXFP8_LOWM_MAX_M``): the drafter refuses a larger one.
+
+    Attributes:
+        fc: ``fc`` over the captured target features.
+        context_kv: the ``[K | V]`` stack of every layer that projects the context rows.
+        qkv: each layer's stacked ``[q | k | v]`` projection of the block decode.
+        down: each layer's MLP down projection.
+        head: the draft head, which is the target's LM head.
+    """
+
+    fc: int = 0
+    context_kv: int = 0
+    qkv: int = 0
+    down: int = 0
+    head: int = 0
 
 
 def _row_spans(rows) -> str:
@@ -151,6 +188,18 @@ def dspark_tp_fusions_enabled() -> bool:
     """Whether a target that asks for the drafter's row-parallel projections fused with their all-reduce and the
     norm after it gets them (``TRTLLM_K31_DSPARK_TP_FUSIONS=1``; off without it)."""
     return os.environ.get("TRTLLM_K31_DSPARK_TP_FUSIONS", "0") == "1"
+
+
+def dspark_gate_up_silu_kernel_enabled() -> bool:
+    """Whether a target that asks for the drafter's MLP gate / up projection and its SiLU-and-multiply in one kernel
+    launch gets it (``TRTLLM_K31_DSPARK_GATE_UP_SILU_KERNEL=1``; off without it).
+
+    The kernel has another switch, ``TRTLLM_K31_DSPARK_FUSED_GATE_UP_SILU`` (``kernels/gemm/splitk_chunked``), for
+    the tuned TEP and DEP targets' drafters, which run the kernel where it serves a call unless that one is 0. This
+    drafter does not read it: here the one launch is an option that stays off until it is asked for, because it
+    changes the drafter's outputs and keeps a reordered copy of every layer's ``[gate | up]`` weight beside the
+    layer's own, so a switch that is on by default would change a target that never ran the kernel."""
+    return os.environ.get("TRTLLM_K31_DSPARK_GATE_UP_SILU_KERNEL", "0") == "1"
 
 
 def fused_block_norm_rope(
@@ -480,6 +529,30 @@ class K31DSparkDraftModel(nn.Module):
             count alone, so every rank takes the same branch (a rank that pushed alone would wait in the finish
             kernel for the others); every other call runs as without the option. A context-only drafter ignores
             the option.
+        mxfp8_max_rows: row bounds (:class:`DSparkMxfp8Rows`) up to which a projection runs on an MXFP8 copy of its
+            weight through the family's MXFP8 projection (``ops/gemm/mxfp8_linear.mxfp8_project``), which also
+            rounds the input rows to MXFP8: ``fc``, the context rows' ``[K | V]`` stack, each layer's stacked
+            ``[q | k | v]`` projection (the one of ``helix_fused_norm_rope``: a drafter without it keeps its three
+            BF16 projections), each layer's MLP down projection (before its all-reduce, which is unchanged) and the
+            draft head (:meth:`mxfp8_head_logits`, for the worker that asks it: the head's own call, and so any
+            worker that does not ask, keeps the BF16 head). The outputs differ from the BF16 projections', so the
+            drafts do; the target's verification reads none of them.
+            The copies are quantized from the BF16 weights when the weights load (the head's when the target's
+            weights are shared), which also compiles the projection's few-row kernels for every row count up to
+            the bound; a step makes no copy and compiles nothing. A bound is at most the rows those kernels serve
+            (``MXFP8_LOWM_MAX_M``), and a larger one is refused. The BF16 weights stay resident beside the
+            copies: a call above its bound, and every call of a projection whose bound is 0, runs as without the
+            option, and a step takes the copy by its row count alone, so every rank takes the same branch.
+            ``fc`` and the down projection get no copy where ``tp_fusions`` fuses them, nor does a weight that is
+            not BF16 on a GPU or that the few-row kernels do not serve. A context-only drafter ignores the option.
+        fused_gate_up_silu: each layer's MLP gate / up projection and its SiLU-and-multiply in one kernel launch
+            (``kernels/gemm/splitk_chunked``) instead of the projection and the activation, at the row counts the
+            kernel has a tactic for. Not bit for bit: the kernel applies the activation to the FP32 sums, which
+            the projection rounds to BF16 first. The kernel reads the ``[gate | up]`` rows in the order of its
+            tiles, so each layer keeps a reordered BF16 weight beside its own; the load builds those and compiles
+            the kernel for every tactic. Any other call runs the projection and the activation: another row
+            count, rows that are not contiguous BF16 at a 32-byte address, weights that are not BF16 on a GPU. A
+            context-only drafter ignores the option.
     """
 
     # The engine DFlashWorker pages the context for a drafter that asks; dflash_forward reads a paged pool only.
@@ -527,6 +600,30 @@ class K31DSparkDraftModel(nn.Module):
     _fc_columns = None
     _tp_fusions_reported = False
     _fc_shard_reported = False
+    # The opt-in MXFP8 copies (``mxfp8_max_rows``): the row bounds, the module of the family's MXFP8 projection once
+    # a load built a copy (None: every projection runs its BF16 call), and each projection's ``(E4M3 values, R128c4
+    # scales)`` (None: no copy): ``fc``, the context rows' stack, every layer's stacked ``[q | k | v]`` and MLP down
+    # projection (one copy per layer) and the draft head; and whether the first block decode on a copy has been
+    # reported.
+    _mxfp8_max_rows = DSparkMxfp8Rows()
+    _mxfp8_ops = None
+    _fc_mxfp8 = None
+    _context_kv_mxfp8 = None
+    _qkv_mxfp8 = None
+    _down_mxfp8 = None
+    _head_mxfp8 = None
+    _mxfp8_reported = False
+    # The MLP gate / up projection and its SiLU-and-multiply in one kernel launch (``fused_gate_up_silu``): the
+    # kernel's module once the load set it up (None: every call runs the projection and the activation), the tactic
+    # of each row count the load compiled the kernel for, every layer's reordered weight by the tile height of
+    # those tactics (transposed, as the kernel reads it), whether the kernel launches with PDL, and whether the
+    # first block decode on it has been reported.
+    _fused_gate_up_silu = False
+    _gate_up_ops = None
+    _gate_up_tactics = None
+    _gate_up_tiled = None
+    _gate_up_pdl = False
+    _gate_up_silu_reported = False
     # No LiLiCorr head, DFlash2 convolutions or candidate selector, and no logit transform.
     _uses_lilicorr = False
     is_dflash2 = False
@@ -552,6 +649,8 @@ class K31DSparkDraftModel(nn.Module):
         helix_fused_norm_rope: bool = False,
         helix_plan_kernel: bool = False,
         tp_fusions: bool = False,
+        mxfp8_max_rows: Optional[DSparkMxfp8Rows] = None,
+        fused_gate_up_silu: bool = False,
     ):
         super().__init__()
         cfg = draft_config.pretrained_config
@@ -588,6 +687,26 @@ class K31DSparkDraftModel(nn.Module):
             bool(helix_plan_kernel) and helix_mapping is not None and not context_kv_only
         )
         self._tp_fusions = bool(tp_fusions) and not context_kv_only
+        if mxfp8_max_rows is not None and not context_kv_only:
+            if min(mxfp8_max_rows) < 0:
+                raise ValueError(
+                    f"The DSpark drafter's MXFP8 row bounds are 0 (off) or row counts: {mxfp8_max_rows}"
+                )
+            if max(mxfp8_max_rows) > 0:
+                # The MXFP8 projection's kernels are CuTe DSL kernels: imported only for a drafter that asks for a
+                # copy. The load compiles its few-row kernels for 1 to the bound rows, and they serve no more rows
+                # than this: the rows of a larger bound would run the general MXFP8 GEMM, which no load compiled.
+                from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
+                    MXFP8_LOWM_MAX_M,
+                )
+
+                if max(mxfp8_max_rows) > MXFP8_LOWM_MAX_M:
+                    raise ValueError(
+                        f"The DSpark drafter's MXFP8 row bounds are at most {MXFP8_LOWM_MAX_M} rows, the most "
+                        f"the MXFP8 projection's few-row kernels serve: {mxfp8_max_rows}"
+                    )
+            self._mxfp8_max_rows = mxfp8_max_rows
+        self._fused_gate_up_silu = bool(fused_gate_up_silu) and not context_kv_only
         model_config = replace(draft_config, spec_config=None, lm_head_gather_output=False)
         # ModelConfig.extra_attrs is init=False, so replace() does not carry the shared custom-op registries.
         model_config.extra_attrs = draft_config.extra_attrs
@@ -742,6 +861,176 @@ class K31DSparkDraftModel(nn.Module):
             self._prewarm_helix_plan_kernel(device)
         if self._tp_fusions:
             self._load_tp_fusions()
+        if self._fused_gate_up_silu:
+            self._load_gate_up_silu_kernel()
+        self._load_mxfp8_copies()
+
+    def _mxfp8_copy(self, ops, weight: torch.Tensor, max_rows: int):
+        """``(E4M3 values, R128c4 scales)`` of a projection ``weight`` for the family's MXFP8 projection
+        (``ops.mxfp8_project``) at 1 to ``max_rows`` rows, with that projection's few-row kernels compiled (here, not
+        at the first step of each row count). None where the bound is 0, the weight is not a BF16 ``[N, K]`` on a
+        GPU, or the few-row kernels do not serve it (``TRTLLM_K31_MXFP8_LOWM=0``, a shape they have no tiles for,
+        where the projection would quantize the rows and run the general MXFP8 GEMM): the projection then keeps its
+        BF16 call."""
+        if (
+            max_rows <= 0
+            or weight.dim() != 2
+            or weight.device.type != "cuda"
+            or weight.dtype != torch.bfloat16
+            or weight.shape[1] % ops.MXFP8_SF_VEC
+            or not ops.mxfp8_lowm_enabled()
+        ):
+            return None
+        values, scale = ops.mxfp8_quantize_weight(weight)
+        if not ops.mxfp8_prewarm_project(values, scale, max_rows):
+            return None
+        return values, scale
+
+    def _load_mxfp8_copies(self) -> None:
+        """Build the MXFP8 copies of the drafter's own projections (``mxfp8_max_rows``) from the weights just
+        loaded, in place of an earlier load's: ``fc``, the context rows' ``[K | V]`` stack (stacked here, as the
+        first context rows would stack it), every layer's stacked ``[q | k | v]`` and every layer's MLP down
+        projection, each where its bound is above 0. A projection ``tp_fusions`` fuses keeps its BF16 weight
+        alone, and the layers' projections are copied for every layer or for none."""
+        rows = self._mxfp8_max_rows
+        if not (rows.fc or rows.context_kv or rows.qkv or rows.down):
+            return
+        # The MXFP8 projection's kernels are CuTe DSL kernels: imported only for a drafter that asks for a copy.
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm import mxfp8_linear as ops
+
+        layers = self.model.layers
+        start = time.perf_counter()
+        self._fc_mxfp8 = self._context_kv_mxfp8 = self._qkv_mxfp8 = self._down_mxfp8 = None
+        if rows.fc and not self._fc_rows:
+            self._fc_mxfp8 = self._mxfp8_copy(ops, self.fc.weight.data, rows.fc)
+        if rows.context_kv:
+            self._build_fused_kv_buffers()
+            self._context_kv_mxfp8 = self._mxfp8_copy(ops, self._fused_kv_weight, rows.context_kv)
+        if rows.qkv and self._fused_qkv_weight is not None:
+            copies = tuple(
+                self._mxfp8_copy(ops, stack, rows.qkv) for stack in self._fused_qkv_weight
+            )
+            self._qkv_mxfp8 = copies if all(copy is not None for copy in copies) else None
+        if rows.down and not self._down_rows:
+            copies = tuple(
+                self._mxfp8_copy(ops, layer.mlp.down_proj.weight.data, rows.down)
+                for layer in layers
+            )
+            self._down_mxfp8 = copies if all(copy is not None for copy in copies) else None
+        asked = (
+            ("fc", self._fc_mxfp8 and (self._fc_mxfp8,), rows.fc),
+            (
+                "the context rows' [K | V] stack",
+                self._context_kv_mxfp8 and (self._context_kv_mxfp8,),
+                rows.context_kv,
+            ),
+            ("every layer's [q | k | v] stack", self._qkv_mxfp8, rows.qkv),
+            ("every layer's MLP down projection", self._down_mxfp8, rows.down),
+        )
+        self._report_mxfp8_copies(ops, asked, time.perf_counter() - start)
+
+    def _report_mxfp8_copies(self, ops, asked, seconds: float) -> None:
+        """Keep the MXFP8 projection's module where a load built a copy, and say which projections run on one, up
+        to how many rows, what the copies hold beside the BF16 weights, and which projections a bound was given
+        for that keep their BF16 call. ``asked`` is ``(name, the projection's copies or None, its row bound)`` per
+        projection."""
+        built, kept, size = [], [], 0
+        for what, copies, max_rows in asked:
+            if copies:
+                built.append(f"{what} at up to {max_rows} rows")
+                size += sum(values.numel() + scale.numel() for values, scale in copies)
+            elif max_rows:
+                kept.append(what)
+        if built:
+            self._mxfp8_ops = ops
+            logger.info(
+                f"K3.1 DSpark drafter: MXFP8 copies of {', '.join(built)} ({size / 2**20:.0f} MiB beside the "
+                f"BF16 weights; quantized and their kernels compiled at load in {seconds:.1f} s)"
+            )
+        if kept:
+            logger.info(
+                f"K3.1 DSpark drafter: no MXFP8 copy is built of {', '.join(kept)}, which keep the BF16 call"
+            )
+
+    def _load_head_mxfp8_copy(self) -> None:
+        """Build the MXFP8 copy of the draft head (``mxfp8_max_rows.head``) once the target's LM head is shared, in
+        place of an earlier load's: of a head that is one BF16 projection without bias or quantization writing
+        BF16 logits, so that its weight is the whole call the worker makes for the block logits."""
+        self._head_mxfp8 = None
+        max_rows = self._mxfp8_max_rows.head
+        if not max_rows:
+            return
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm import mxfp8_linear as ops
+
+        start = time.perf_counter()
+        head = self.lm_head
+        weight = getattr(head, "weight", None)
+        if (
+            isinstance(weight, torch.Tensor)
+            and getattr(head, "bias", None) is None
+            and not getattr(head, "has_any_quant", True)
+            and getattr(head, "output_dtype", None) in (None, weight.dtype)
+        ):
+            self._head_mxfp8 = self._mxfp8_copy(ops, weight.data, max_rows)
+        asked = (("the draft head", self._head_mxfp8 and (self._head_mxfp8,), max_rows),)
+        self._report_mxfp8_copies(ops, asked, time.perf_counter() - start)
+
+    def _load_gate_up_silu_kernel(self) -> None:
+        """Set up the one-launch MLP gate / up projection and SiLU-and-multiply (``fused_gate_up_silu``) from the
+        weights just loaded, in place of an earlier load's: the kernel's tactic for every row count it serves,
+        every layer's ``[gate | up]`` rows in the order of those tactics' tiles, kept beside the weight, and the
+        kernel compiled for every tactic (one launch over zeros each), so that no step compiles one. Nothing is set
+        up for weights that are not BF16 on a GPU, a projection wider than a rank's shard
+        (``_GATE_UP_SILU_MAX_FEATURES``) or a shape the kernel has no tactic for: every call then runs the
+        projection and the activation."""
+        self._gate_up_ops = self._gate_up_tactics = self._gate_up_tiled = None
+        weights = [layer.mlp.gate_up_proj.weight.data for layer in self.model.layers]
+        out_features, in_features = weights[0].shape
+        ops, tactics = None, {}
+        if (
+            weights[0].device.type == "cuda"
+            and weights[0].dtype == torch.bfloat16
+            and out_features <= _GATE_UP_SILU_MAX_FEATURES
+        ):
+            # The kernel is a CuTe DSL kernel: imported only for weights it can read.
+            from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm import (
+                splitk_chunked as ops,
+            )
+
+            for rows in range(1, _GATE_UP_SILU_MAX_ROWS + 1):
+                tactic = ops.dspark_gate_up_swiglu_config(rows, out_features, in_features)
+                if tactic is not None:
+                    tactics[rows] = tuple(tactic)
+        if not tactics:
+            logger.info(
+                f"K3.1 DSpark drafter: no one-launch kernel serves the MLP gate / up projection "
+                f"[{out_features}, {in_features}] ({weights[0].dtype} on {weights[0].device}), which keeps the "
+                f"projection and the activation"
+            )
+            return
+        start = time.perf_counter()
+        pdl = get_env_enable_pdl()
+        tiled = {
+            height: [ops.permute_gate_up_weight(weight, height).t() for weight in weights]
+            for height in sorted({tactic[0] for tactic in tactics.values()})
+        }
+        # One launch per tactic, at the fewest rows it serves.
+        fewest = {}
+        for rows, tactic in tactics.items():
+            fewest.setdefault(tactic, rows)
+        for tactic, rows in fewest.items():
+            x = torch.zeros((rows, in_features), dtype=torch.bfloat16, device=weights[0].device)
+            out = x.new_empty((rows, out_features // 2))
+            ops.run_chunked_splitk_swiglu(x, tiled[tactic[0]][0], out, pdl, tactic)
+        self._gate_up_ops, self._gate_up_tactics = ops, tactics
+        self._gate_up_tiled, self._gate_up_pdl = tiled, pdl
+        size = sum(weight.numel() * weight.element_size() for weight in weights) * len(tiled)
+        logger.info(
+            f"K3.1 DSpark drafter: the MLP gate / up projection and its SiLU-and-multiply run in one kernel launch "
+            f"at {_row_spans(tactics)} rows ({len(fewest)} tactics compiled at load in "
+            f"{time.perf_counter() - start:.1f} s; the reordered weights hold {size / 2**20:.0f} MiB beside the "
+            f"layers' own)"
+        )
 
     def _load_tp_fusions(self) -> None:
         """Set up the fused row-parallel projections (``tp_fusions``) when the weights load: find the MNNVL group
@@ -1139,11 +1428,13 @@ class K31DSparkDraftModel(nn.Module):
         return {k for _, keys in sources.values() for k in keys}
 
     def load_weights_from_target_model(self, target_model: torch.nn.Module) -> None:
-        """Share the target's embedding and LM head; a context-only drafter reads neither."""
+        """Share the target's embedding and LM head; a context-only drafter reads neither. The draft head's MXFP8
+        copy (``mxfp8_max_rows``) is built here, of the LM head as the target loaded it."""
         if self.context_kv_only:
             return
         self.model.embed_tokens = target_model.model.embed_tokens
         self.lm_head = target_model.lm_head
+        self._load_head_mxfp8_copy()
 
     # -- heads -------------------------------------------------------------
 
@@ -1160,13 +1451,55 @@ class K31DSparkDraftModel(nn.Module):
             base_logits, first_prev_tokens, self.markov_w1, self.markov_w2, tp_exchange
         )
 
+    def mxfp8_head_logits(self, lm_head, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+        """This rank's block logits ``hidden_states @ lm_head.weight^T`` on the draft head's MXFP8 copy
+        (``mxfp8_max_rows``): the rows of the LM head this rank holds, in the head's BF16. None where the copy does
+        not serve the call (no copy, an ``lm_head`` that is not the drafter's, more rows than the bound): the
+        worker then asks the head itself. Only a worker that calls this reads the copy: the drafter's own head
+        calls (``logits_processor`` over ``lm_head``) are the BF16 head's."""
+        if self._head_mxfp8 is None or lm_head is not self.lm_head:
+            return None
+        return self._mxfp8_projection(self._head_mxfp8, self._mxfp8_max_rows.head, hidden_states)
+
+    # -- MXFP8 copies ------------------------------------------------------
+
+    def _mxfp8_projection(self, copy, max_rows: int, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """``x @ weight^T`` on a projection's MXFP8 ``copy`` for ``[rows, K]`` ``x`` of 1 to ``max_rows`` rows
+        (``mxfp8_max_rows``); None for any other call (no copy, another shape, more rows), which the caller then
+        runs on the BF16 weight. Only the shape of ``x`` is asked, so every rank takes the same branch."""
+        if copy is None or x.dim() != 2 or not 0 < x.shape[0] <= max_rows:
+            return None
+        return self._mxfp8_ops.mxfp8_project(x, *copy)
+
+    def _gate_up_silu(self, layer_idx: int, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """``silu(gate) * up`` of layer ``layer_idx``'s ``[gate | up]`` projection of ``x`` in one kernel launch
+        (``fused_gate_up_silu``), at a row count the load compiled the kernel for. None at any other row count and
+        for rows the kernel does not read where they are (not contiguous BF16 at a 32-byte address): the caller
+        then runs the projection and the activation."""
+        if self._gate_up_ops is None:
+            return None
+        tactic = self._gate_up_tactics.get(x.shape[0])
+        if (
+            tactic is None
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or x.data_ptr() % 32
+        ):
+            return None
+        weight_t = self._gate_up_tiled[tactic[0]][layer_idx]
+        out = x.new_empty((x.shape[0], weight_t.shape[1] // 2))
+        return self._gate_up_ops.run_chunked_splitk_swiglu(
+            x, weight_t, out, self._gate_up_pdl, tactic
+        )
+
     # -- target features ---------------------------------------------------
 
     def project_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``hidden_norm(fc(hidden_states))``: the captured target features in the drafter's hidden space. Where
         ``fc`` is split (``tp_fusions``), at a row count the load compiled the fused form for, each rank projects
         its columns of the features and the group's all-reduce applies the norm; every rank holds the same
-        features."""
+        features. Where ``fc`` has an MXFP8 copy (``mxfp8_max_rows``), calls of up to its row bound project on
+        it."""
         hidden_states = hidden_states.to(self.fc.weight.dtype)
         if hidden_states.dim() == 2 and hidden_states.shape[0] in self._fc_rows:
             shard, norm = self._fc_shard, self.hidden_norm
@@ -1191,7 +1524,10 @@ class K31DSparkDraftModel(nn.Module):
                 norm.weight,
                 norm.eps,
             )
-        return self.hidden_norm(self.fc(hidden_states))
+        projected = self._mxfp8_projection(self._fc_mxfp8, self._mxfp8_max_rows.fc, hidden_states)
+        if projected is None:
+            projected = self.fc(hidden_states)
+        return self.hidden_norm(projected)
 
     def _fused_projection(self, linear, x: torch.Tensor, residual: torch.Tensor, norm, rows):
         """``norm(residual + all_reduce(x @ linear.weight^T))`` in two kernel launches (``tp_fusions``) at a row
@@ -1260,7 +1596,8 @@ class K31DSparkDraftModel(nn.Module):
 
         ``projected_hidden`` is ``hidden_norm(fc(captures))``; no input norm. Each row is ``[K | V]`` of every KV
         head, K normalized per head and rotated to its position. ``freqs`` replaces the RoPE table that
-        ``positions`` index (``dflash2_rope_rows``).
+        ``positions`` index (``dflash2_rope_rows``). Where the ``[K | V]`` stack has an MXFP8 copy
+        (``mxfp8_max_rows``), a slab of up to its row bound is projected on it.
         """
         if self._fused_kv_weight is None:
             self._build_fused_kv_buffers()
@@ -1275,7 +1612,12 @@ class K31DSparkDraftModel(nn.Module):
         )
         for start in range(0, n, _CONTEXT_SLAB):
             stop = min(n, start + _CONTEXT_SLAB)
-            kv = F.linear(projected_hidden[start:stop].to(weight.dtype), weight)
+            slab = projected_hidden[start:stop].to(weight.dtype)
+            kv = self._mxfp8_projection(
+                self._context_kv_mxfp8, self._mxfp8_max_rows.context_kv, slab
+            )
+            if kv is None:
+                kv = F.linear(slab, weight)
             kv = kv.view(stop - start, layers, 2, heads, head_dim)
             rotation = table.index_select(0, positions[start:stop])[:, None, None]
             keys = rms_norm_rope(kv[:, :, 0], norm_weight, self._k_norm_eps, rotation)
@@ -1376,6 +1718,13 @@ class K31DSparkDraftModel(nn.Module):
         h = None
         layers = self.model.layers
         fused_launches = 0
+        # The opt-in MXFP8 copies of the stacked [q | k | v] and MLP down projections (``mxfp8_max_rows``), one per
+        # layer, and the projections of this decode that ran on one; the MLP gate / up projections that ran with
+        # their SiLU-and-multiply in one kernel launch (``fused_gate_up_silu``).
+        mxfp8_rows = self._mxfp8_max_rows
+        qkv_copies = self._qkv_mxfp8 or (None,) * len(layers)
+        down_copies = self._down_mxfp8 or (None,) * len(layers)
+        mxfp8_launches = gate_up_launches = 0
         for layer_idx, layer in enumerate(layers):
             attn = layer.self_attn
             norm = layer.input_layernorm
@@ -1389,10 +1738,14 @@ class K31DSparkDraftModel(nn.Module):
                 )
 
             if fused_norm_rope:
-                query, block_rows = fused_block_norm_rope(
-                    bf16_linear(
+                qkv = self._mxfp8_projection(qkv_copies[layer_idx], mxfp8_rows.qkv, h)
+                mxfp8_launches += qkv is not None
+                if qkv is None:
+                    qkv = bf16_linear(
                         h, self._fused_qkv_weight[layer_idx], attn.q_proj.use_custom_cublas_mm
-                    ),
+                    )
+                query, block_rows = fused_block_norm_rope(
+                    qkv,
                     attn.q_norm.weight,
                     attn.q_norm.variance_epsilon,
                     attn.k_norm.weight,
@@ -1477,7 +1830,10 @@ class K31DSparkDraftModel(nn.Module):
                     attn.o_proj(attn_out), residual, norm.weight, norm.variance_epsilon
                 )
             h2, residual = fused
-            gated = silu_and_mul(layer.mlp.gate_up_proj(h2))
+            gated = self._gate_up_silu(layer_idx, h2)
+            gate_up_launches += gated is not None
+            if gated is None:
+                gated = silu_and_mul(layer.mlp.gate_up_proj(h2))
             last = layer_idx + 1 == len(layers)
             norm = self.model.norm if last else layers[layer_idx + 1].input_layernorm
             fused = self._fused_projection(
@@ -1485,10 +1841,34 @@ class K31DSparkDraftModel(nn.Module):
             )
             fused_launches += fused is not None
             if fused is None:
-                hidden_states, h = layer.mlp.down_proj(gated), None
+                down_proj = layer.mlp.down_proj
+                partial = self._mxfp8_projection(down_copies[layer_idx], mxfp8_rows.down, gated)
+                mxfp8_launches += partial is not None
+                if partial is None:
+                    hidden_states = down_proj(gated)
+                elif down_proj.all_reduce is None:
+                    hidden_states = partial
+                else:
+                    # This rank's partial on the copy, then the all-reduce the projection runs after its own.
+                    hidden_states = allreduce_module(
+                        partial, down_proj.all_reduce, FUSION_NONE, None, None
+                    )
+                h = None
             else:
                 h, residual = fused
 
+        if mxfp8_launches and not self._mxfp8_reported:
+            self._mxfp8_reported = True
+            logger.info(
+                f"DSpark block decode: {mxfp8_launches} of {2 * len(layers)} [q | k | v] and MLP down projections "
+                f"run on MXFP8 copies (first at {num_tokens} rows)"
+            )
+        if gate_up_launches and not self._gate_up_silu_reported:
+            self._gate_up_silu_reported = True
+            logger.info(
+                f"DSpark block decode: {gate_up_launches} of {len(layers)} MLP gate / up projections run with "
+                f"their SiLU-and-multiply in one kernel launch (first at {num_tokens} rows)"
+            )
         if fused_launches and not self._tp_fusions_reported:
             self._tp_fusions_reported = True
             logger.info(
@@ -1508,7 +1888,9 @@ __all__ = [
     "DSparkBackbone",
     "DSparkDecoderLayer",
     "DSparkMLP",
+    "DSparkMxfp8Rows",
     "K31DSparkDraftModel",
+    "dspark_gate_up_silu_kernel_enabled",
     "dspark_head_config",
     "dspark_norm_rope_kernel_enabled",
     "dspark_tp_fusions_enabled",
