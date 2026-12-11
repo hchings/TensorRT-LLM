@@ -6,8 +6,9 @@
 A generation step of up to ``_QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS`` rows predicts its Top-K on the calling stream
 while the auxiliary stream runs the deferred ``q_b``, the padding heads, the W_UK absorption and the generation RoPE;
 the attention call takes that prediction, and the step ends as on the one-stream path: the CP combine and the V
-projection, or the Helix value exchange. Which steps take the path, where each launch is issued, and that the
-attention call, the value exchange and the output see the same bits as on the one-stream path.
+projection, or the Helix value exchange. Which steps take the path, where each launch is issued (the two streams
+fork where the prediction records it, behind its index logits), and that the attention call, the value exchange and
+the output see the same bits as on the one-stream path.
 """
 
 from contextlib import contextmanager
@@ -114,6 +115,7 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
     current_stream = "main"
     aux_stream = object()
     predictions = []
+    handed = []
     seen = []
     exchanged = []
 
@@ -162,13 +164,20 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
         bmm1.fill_(0.5)
         bmm2.fill_(2.0)
 
-    def fake_predict(mla_, q, md, **kwargs):
+    def fake_predict(mla_, q, md, *, fork_event=None, **kwargs):
+        """``helix_mla_predict`` on a step the key-sharded merge serves: a prediction handed ``fork_event`` records
+        it behind its index logits."""
         calls.append(("predict", current_stream))
         assert q.shape[0] == _ROWS
         assert kwargs == dict(
             attention_input_type=modeling.AttentionInputType.generation_only,
             sparse_backend_args="args",
         )
+        handed.append(fork_event)
+        if fork_event is not None:
+            calls.append(("logits", current_stream))
+            fork_event.record()
+            calls.append(("top_k", current_stream))
         predictions.append((torch.arange(_ROWS * 2).view(_ROWS, 2), None))
         return predictions[-1]
 
@@ -284,10 +293,15 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
     # The query chain runs beside it and is joined before the attention call.
     _order(calls, ("q_b", side), ("absorb", side), ("rope", side), ("attention", "main"))
     if multi_stream:
+        # The prediction records the fork, once, behind its index logits: the chain's q_b, which would queue with
+        # them, starts there and runs beside the Top-K.
+        assert handed == [mla.ln_events[0]] and mla.ln_events[0].count == 1
         _order(
             calls,
-            ("fork1_record", "main"),
             ("predict", "main"),
+            ("logits", "main"),
+            ("fork1_record", "main"),
+            ("top_k", "main"),
             ("fork1_wait", "aux"),
             ("q_b", "aux"),
             ("rope", "aux"),
@@ -296,6 +310,8 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
             ("attention", "main"),
         )
     else:
+        # No fork: the prediction is handed no event and records none.
+        assert handed == [None]
         assert not any(name.endswith(("_record", "_wait")) for name, _ in calls)
 
     # The one-stream path (no rows under the cap) on the q that Op 2 then projects: the attention call predicts

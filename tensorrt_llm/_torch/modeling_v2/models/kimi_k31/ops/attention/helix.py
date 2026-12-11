@@ -703,7 +703,9 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
       ``_apply_helix_gen_ownership``, the generation rows' indexer-K slots on the owning rank only, and
       ``helix_key_shard_next_n``, which merge the step's decode Top-K takes (``_helix_key_shard_next_n``). A verify
       step of uniform groups takes the engine's decode metadata and that ownership from one launch
-      (``_run_fused_dsa_decode_metadata``).
+      (``_run_fused_dsa_decode_metadata``);
+    * attention call: the fork event of a prediction made ahead of the call, from the prediction to whatever
+      records it (``hand_helix_fork_event``, ``take_helix_fork_event``; :func:`helix_mla_predict`).
 
     The engine methods it overrides only adapt to those methods, and are the engine's without Helix:
     ``__post_init__``, ``set_decode_graph_variant`` and ``decode_graph_variant`` (the engine's for every other
@@ -719,6 +721,8 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     #: The rows per request of the step under way where the key-sharded merge serves its decode Top-K, else 0 (the
     #: all-gather merge): set on every KV-length refresh.
     helix_key_shard_next_n = 0
+    #: The fork event of the prediction under way (``hand_helix_fork_event``), until it is taken; None otherwise.
+    _helix_fork_event = None
     #: Whether the KV-length refresh under way took the decode metadata and the Helix ownership from one launch.
     _helix_one_launch_metadata = False
     #: Whether this object has logged its first one-launch refresh.
@@ -1023,6 +1027,18 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
                 self.scheduler_metadata_buffer_expanded,
             )
 
+    # --- attention call ---
+
+    def hand_helix_fork_event(self, event: Optional[torch.cuda.Event]) -> None:
+        """Hand the prediction under way the event its caller's other stream waits on (:func:`helix_mla_predict`,
+        ``fork_event``), for the decode Top-K to record; None: nothing waits."""
+        self._helix_fork_event = event
+
+    def take_helix_fork_event(self) -> Optional[torch.cuda.Event]:
+        """The event handed (``hand_helix_fork_event``), once: whoever takes it records it. None without one."""
+        event, self._helix_fork_event = self._helix_fork_event, None
+        return event
+
 
 class K31HelixDSABackend(DSATrtllmAttention):
     """The DSA backend class the general targets declare under Helix CP (``RuntimeHooks.attention_backend_cls``): the
@@ -1233,6 +1249,8 @@ def _take_helix_decode_top_k(indexer) -> None:
     CuTe DSL paged logits (query rows x index heads, at most ``MAX_N_TILE`` over FP8 index keys and the FP4 kernel's
     widest tile over FP4 ones), so it takes steps of up to that many rows per request, a boundary fixed here. The
     engine's hook carries no query scale, which the FP4 logits read: ``forward_from_projected`` keeps the call's.
+    Nor does it carry the fork event of a prediction made ahead of its attention call (:func:`helix_mla_predict`):
+    the hook's call takes it from the metadata (``take_helix_fork_event``) and hands it to the merge.
     """
     top_k = indexer.top_k
     select = top_k.forward
@@ -1245,11 +1263,19 @@ def _take_helix_decode_top_k(indexer) -> None:
     )
 
     def fill_decode_topk(metadata, q, weights, topk_indices_buffer, token_offset, num_gen_tokens):
+        # The call's query scales (None over FP8 index keys) and the fork event of a prediction made ahead.
         return key_shard_top_k(
-            metadata, q, weights, topk_indices_buffer, token_offset, num_gen_tokens, call["q_scale"]
+            metadata,
+            q,
+            weights,
+            topk_indices_buffer,
+            token_offset,
+            num_gen_tokens,
+            call["q_scale"],
+            fork_event=metadata.take_helix_fork_event(),
         )
 
-    indexer._fill_decode_topk = fill_decode_topk if indexer.use_fp4 else key_shard_top_k
+    indexer._fill_decode_topk = fill_decode_topk
 
     def forward_from_projected(metadata, hidden_states, indexer_intermediates, is_generation=None):
         num_gen_tokens = metadata.num_tokens - metadata.num_ctx_tokens
@@ -1619,6 +1645,7 @@ def _helix_key_shard_top_k(
     token_offset: int,
     num_gen_tokens: int,
     q_scale: Optional[torch.Tensor] = None,
+    fork_event: Optional[torch.cuda.Event] = None,
 ) -> bool:
     """The engine indexer's ``_fill_decode_topk`` under Helix: fill the generation rows of ``topk_indices_buffer``
     with this rank's share of each row's global Top-K by the key-sharded merge, and return True; or return False,
@@ -1651,12 +1678,20 @@ def _helix_key_shard_top_k(
     whose shape the group has run before makes the push and the merge as one launch
     (``helix_key_shard_push_first_step``): the same rows, counts and no-op rows, handed to the combine as the
     merge's are.
+
+    ``fork_event``: the event of a prediction made ahead of its attention call, which the work its caller runs on
+    another stream waits on (:func:`helix_mla_predict`); None: nothing waits. It is recorded here, once: right
+    after the logits launch, so that work starts behind the logits and runs beside the launches after them (the
+    local Top-K, then the pack and the merge or the one push-first launch); on a step left to the decode branch,
+    before returning, ahead of that branch's logits.
     """
     next_n = metadata.helix_key_shard_next_n
-    if not 0 < next_n <= max_next_n:
-        return False
-    shard = _helix_key_shard(metadata, topk_indices_buffer.shape[1])
+    shard = None
+    if 0 < next_n <= max_next_n:
+        shard = _helix_key_shard(metadata, topk_indices_buffer.shape[1])
     if shard is None:
+        if fork_event is not None:
+            fork_event.record()
         return False
     ws = shard.ws
     num_gen = metadata.num_generations
@@ -1697,6 +1732,9 @@ def _helix_key_shard_top_k(
             None,
             logits,
         )
+    if fork_event is not None:
+        # The logits take every SM: what waits for the event starts here, beside the launches that follow.
+        fork_event.record()
     local = ws.local_topk[:num_gen_tokens]
     if num_gen_tokens in shard.gvr_rows and _helix_local_topk_long(metadata):
         indexer_topk_decode_gvr(logits, row_lens, local, 1, ws.local_width)
@@ -1733,7 +1771,9 @@ def _helix_key_shard_top_k(
     return True
 
 
-def helix_mla_predict(mla, q: torch.Tensor, metadata, **kwargs):
+def helix_mla_predict(
+    mla, q: torch.Tensor, metadata, *, fork_event: Optional[torch.cuda.Event] = None, **kwargs
+):
     """The sparse prediction of ``mla``'s next :func:`helix_mla_partials` call, made ahead of it: what the engine
     backend's ``sparse_attn_predict`` returns for the call (this rank's share of each row's Top-K, in latent-pool
     indices). Pass it to that call as ``predicted``.
@@ -1741,9 +1781,34 @@ def helix_mla_predict(mla, q: torch.Tensor, metadata, **kwargs):
     ``q`` carries only the row count; ``kwargs`` are the call's ``attention_input_type`` and ``sparse_backend_args``.
     For a call whose prediction reads nothing else of its forward arguments: an FP8 or BF16 latent pool without KV
     offload (over an NVFP4 pool, and with offload, the prediction also fills the call's runtime parameters).
+
+    ``fork_event``: the event the caller's other stream waits on, to start the work it runs beside the prediction
+    (``maybe_execute_in_parallel``'s ``event0`` with ``fork_recorded_by_fn0``). The prediction records it on the
+    calling stream, once:
+
+    * right after the index logits launch, where the key-sharded merge serves the step
+      (:func:`_helix_key_shard_top_k`). Those logits take every SM, so a kernel launched with them queues with them
+      and holds back the Top-K behind both: the other stream's work starts behind the logits and runs beside the
+      local Top-K, the push and the merge;
+    * before its first launch, as a caller without the argument forks, where no such logits are ahead: a layer
+      without an indexer (it shares a Top-K) and a step the all-gather merge serves;
+    * otherwise before it returns: at the merge's hook, ahead of the decode branch's logits, on a step the hook
+      leaves to that branch after all; once the backend's call is over, where the hook was never asked (a reused
+      Top-K, a failed prediction).
     """
-    with metadata.token_sparse_call():
-        return mla.mqa.sparse_attn_predict(q, None, metadata, AttentionForwardArgs(**kwargs))
+    if fork_event is not None and not (
+        mla.mqa.indexer is not None and metadata.helix_key_shard_next_n
+    ):
+        fork_event.record()
+        fork_event = None
+    metadata.hand_helix_fork_event(fork_event)
+    try:
+        with metadata.token_sparse_call():
+            return mla.mqa.sparse_attn_predict(q, None, metadata, AttentionForwardArgs(**kwargs))
+    finally:
+        fork_event = metadata.take_helix_fork_event()
+        if fork_event is not None:
+            fork_event.record()
 
 
 def helix_mla_partials(
