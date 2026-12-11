@@ -345,11 +345,15 @@ def _run_and_check_fp8(
     repeats: int = 1,
     predicted_tokens_per_seq: int = 1,
     validate: bool = True,
+    padding_heads: int = 0,
 ) -> _Fp8Run:
     """One generation step over an fp8-e4m3 latent pool. Verifies the three
     fp8 buffers, the quantized cache append, the scheduler buffers, that the
     op writes nothing else in the pool, and that fused_q/q_pe/latent_cache all
-    come back bitwise untouched."""
+    come back bitwise untouched. With `padding_heads`, the prepared step then
+    runs on the query a target that pads its heads hands the op (the last
+    `padding_heads` heads zero), with q_pe in a buffer of its own and in the
+    query's own tail."""
     gen_ids = request_ids[num_contexts:]
     num_gen = len(gen_ids)
     p = predicted_tokens_per_seq
@@ -381,7 +385,11 @@ def _run_and_check_fp8(
     pool = env.pool_tensor()
     pool_before = pool.clone()
 
-    def call() -> None:
+    def call(
+        fused_q: torch.Tensor = fused_q,
+        q_pe: torch.Tensor = q_pe,
+        quant_q_buffer: torch.Tensor = quant_q_buffer,
+    ) -> None:
         # Driving the guard over every production call is what proves it admits
         # what it is supposed to admit. `validate=False` is for the one case
         # that drives a non-reciprocal scale pair on purpose -- a
@@ -520,6 +528,56 @@ def _run_and_check_fp8(
         pool_after_first = pool.clone()
         call()
         torch.testing.assert_close(quant_q_buffer, quant_q_before, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(
+            pool.view(torch.uint8),
+            pool_after_first.view(torch.uint8),
+            rtol=0.0,
+            atol=0.0,
+        )
+
+    # 8. The padded query: the padding heads zero in the query and in q_pe.
+    #    The op writes every byte of quant_q_buffer -- whatever the buffer
+    #    held, a zero fill of the padding heads included, the bytes after the
+    #    call are the same -- the real heads as it wrote them above and the
+    #    padding heads as zeros. With q_pe in the query's own tail instead of
+    #    a buffer of its own -- the tail is free on this path, the op neither
+    #    reads nor writes it as part of the query -- it writes the same bytes
+    #    and still leaves the query alone.
+    if padding_heads:
+        real_heads = num_heads - padding_heads
+        pool_after_first = pool.clone()
+        padded_q = fused_q_orig.clone()
+        padded_q[:, real_heads:] = 0
+        padded_q_orig = padded_q.clone()
+        padded_q_pe = q_pe_orig.clone()
+        padded_q_pe[:, real_heads:] = 0
+        own_buffer = torch.full_like(quant_q_buffer, 255)
+        call(padded_q, padded_q_pe, own_buffer)
+        torch.testing.assert_close(padded_q, padded_q_orig, rtol=0.0, atol=0.0)
+        _assert_bytes_equal(
+            own_buffer[:, :real_heads],
+            quant_q_buffer[:, :real_heads],
+            "quant_q_buffer real heads of the padded query",
+        )
+        # A zero of either sign: the rotation of a zero q_pe can leave -0,
+        # the byte 0x80. Nothing but the sign bit is set in a padding head.
+        padding_bytes = own_buffer[:, real_heads:]
+        assert not (padding_bytes & 0x7F).any(), "quant_q_buffer padding heads are not zeros"
+        zero_filled = torch.zeros_like(quant_q_buffer)
+        call(padded_q, padded_q_pe, zero_filled)
+        _assert_bytes_equal(
+            zero_filled,
+            own_buffer,
+            "quant_q_buffer over a zero-filled buffer and a 0xFF-filled one",
+        )
+
+        packed_q = padded_q_orig.clone()
+        packed_q[..., KV_LORA_RANK:] = padded_q_pe
+        packed_q_orig = packed_q.clone()
+        in_the_tail = torch.full_like(quant_q_buffer, 255)
+        call(packed_q, packed_q[..., KV_LORA_RANK:], in_the_tail)
+        torch.testing.assert_close(packed_q, packed_q_orig, rtol=0.0, atol=0.0)
+        _assert_bytes_equal(in_the_tail, own_buffer, "quant_q_buffer with q_pe in the query's tail")
         torch.testing.assert_close(
             pool.view(torch.uint8),
             pool_after_first.view(torch.uint8),
@@ -1234,6 +1292,35 @@ def test_fp8_kv_mtp_production_sweep() -> None:
                 q_lora_rank=Q_LORA_RANK_R1,
                 repeats=2,
                 predicted_tokens_per_seq=p,
+            )
+        finally:
+            env.shutdown()
+
+
+def test_fp8_kv_padded_query_carries_q_pe() -> None:
+    """The generation call of a target that pads its heads for the kernel (the
+    Kimi K3.1 Helix target: 96 heads a rank, padded to 128 with zero heads).
+    The op writes the padding heads of quant_q_buffer itself, so the caller
+    need not fill them, and it takes q_pe from the padded query's own tail as
+    it takes it from a padded buffer, bit for bit. At one row per sequence
+    and at a 3-row verify window."""
+    for p in (1, 3):
+        torch.manual_seed(40 + p)
+        env = _fp8_env()
+        try:
+            cached = [PAGE32 - p, PAGE32, 2 * PAGE32 - 1]
+            env.kv_cache_manager.add_dummy_requests([0, 1, 2], token_nums=cached)
+            _run_and_check_fp8(
+                env,
+                request_ids=[0, 1, 2],
+                seq_lens=[p] * 3,
+                num_contexts=0,
+                cached_lens=cached,
+                q_pe_contiguous=False,
+                q_scaling=Q_SCALING_R1,
+                q_lora_rank=Q_LORA_RANK_R1,
+                predicted_tokens_per_seq=p,
+                padding_heads=32,
             )
         finally:
             env.shutdown()

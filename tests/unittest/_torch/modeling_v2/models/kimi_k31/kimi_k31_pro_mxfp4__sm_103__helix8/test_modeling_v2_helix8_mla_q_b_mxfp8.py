@@ -67,6 +67,8 @@ def _mla(bound: int = 0):
     mla.num_heads_attn = modeling.padded_attention_heads(HEADS)
     mla.q_lora_rank, mla.kv_lora_rank = Q_LORA, KV_LORA
     mla.qk_nope_head_dim, mla.qk_rope_head_dim, mla.qk_head_dim = NOPE, ROPE, NOPE + ROPE
+    # An FP8 latent pool, the only one the query chain runs over: how the chain pads ``q_pe`` depends on it.
+    mla.mqa = SimpleNamespace(has_fp8_kv_cache=True)
     mla.q_b_proj = SimpleNamespace(
         weight=nn.Parameter(
             torch.randn((N, Q_LORA), device="cuda", dtype=BF, generator=gen) * 0.05,
