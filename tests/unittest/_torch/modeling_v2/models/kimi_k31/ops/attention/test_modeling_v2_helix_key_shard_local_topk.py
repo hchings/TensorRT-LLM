@@ -13,7 +13,11 @@ GPU (sm_103): which step sizes a workspace runs the GVR for and which it compile
 afterwards, eager or captured; both kernels select the reference's keys of the same workspace rows (the same scores
 where a row's boundary scores are equal), tails and short rows included; pushed and merged over a group's ranks on
 one GPU, the rows and counts equal the merge reference bit for bit with either kernel and with ranks on different
-kernels; a step captured in a CUDA graph (GVR, push, merge) replays on new scores and lengths.
+kernels; a step captured in a CUDA graph (GVR, push, merge) replays on new scores and lengths. Through the step's
+own call on the family's metadata, the merge also writes the Helix combine's no-op rows (no local KV within a row's
+bound, or nothing kept), which the call's combine takes: bit for bit the rows the combine computes from the same
+step, on verify windows and on one row per request, with either kernel and with ranks on different kernels, and
+replayed from a captured step.
 
 The four-rank run of the whole step is ``test_modeling_v2_helix_key_shard.py``.
 """
@@ -23,8 +27,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-__extra_import_path__ = ["../.."]
+__extra_import_path__ = ["../..", "."]
 from _k31_utils import on_sm  # noqa: E402 — needs the path declared above
+from _rubin_dsa_metadata_util import bare  # noqa: E402 — needs the path declared above
 
 from tensorrt_llm._torch.attention.backends.interface import GraphVariant
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
@@ -794,3 +799,247 @@ def test_a_captured_step_replays_on_new_scores_and_lengths(rows):
         _merged_equals_the_reference(outs, *step, why)
     assert set(gvr_topk_decode_host._VARLEN_CACHE) == launchers
     assert workspaces[0].state.tolist()[3] == 0, "a merge waited out its spin bound"
+
+
+# --- GPU: the combine's no-op rows, written by the step's merge ---
+
+#: Latent Top-K rows of the context request ahead of the generation rows.
+_CTX_ROWS = 3
+#: Generation rows of a no-op rows step: the largest step a workspace compiles the GVR for.
+_NOOP_ROWS = _GVR_ROWS
+#: Rows per request of a step: verify windows with per-token bounds, or a plain decode step.
+_NOOP_STEPS = {"verify windows": 3, "one row per request": 1}
+#: What a step must leave in the row lengths it does not write.
+_UNWRITTEN = 9
+
+
+def _noop_lens(gen, shift: int = 0):
+    """Every rank's row lengths of a step that holds each kind of row of the Helix combine. Rank 0, whose keys score
+    best (``skew=1``), holds a whole Top-K of some rows, of which the other ranks then keep nothing whatever they
+    hold; one key less; a few keys; or none (rows 5, 6 and 10). Every other rank holds no key of three rows.
+    ``shift`` moves every rank's rows by as many."""
+    rank0 = [_WIDTH, _MIN_KEYS, _TOP_K, 3_000, 100, 0, 0, 1, _TOP_K - 1, _WIDTH, 0, 500]
+    lens = [torch.tensor(rank0, dtype=torch.int32)]
+    rows = torch.arange(_NOOP_ROWS)
+    for rank in range(1, _WORLD):
+        row_lens = torch.randint(3_000, _WIDTH + 1, (_NOOP_ROWS,), generator=gen, dtype=torch.int32)
+        row_lens[(rows + rank) % 4 == 0] = 0
+        lens.append(row_lens)
+    return [row_lens.roll(shift) for row_lens in lens]
+
+
+class _HookGroup:
+    """The ranks of a CP 8 group on one GPU, each through ``helix._helix_key_shard_top_k`` on the family's metadata
+    of its step (a context request ahead of the generation requests): the logits are the scores loaded into the
+    rank's workspace, and every rank's merge launches once every rank has pushed, as the ranks of a group run."""
+
+    def __init__(self, monkeypatch, next_n: int):
+        monkeypatch.setattr(helix, "_helix_key_shard_gvr_enabled", lambda: True)
+        rows, requests = _NOOP_ROWS, _NOOP_ROWS // next_n
+        self.next_n = next_n
+        self.spec = next_n > 1
+        self.workspaces = _workspaces()
+        self.shards = [helix._HelixKeyShard(ws) for ws in self.workspaces]
+        assert all(rows in shard.gvr_rows for shard in self.shards)
+        self.kernels = _GROUP_KERNELS["radix"]
+        self.launched = {"gvr": 0, "radix": 0}
+        self.merges = []
+
+        def filled(dtype, fill, *shape):
+            return [torch.full(shape, fill, dtype=dtype, device="cuda") for _ in range(_WORLD)]
+
+        # The step's buffers, longer than the step as the engine's are: the per-token bounds, the requests' index
+        # keys and local KV lengths, and the token-sparse row lengths (the context request's row first).
+        self.kv_bounds = filled(torch.int32, 0, rows + 2)
+        self.gen_lens = filled(torch.int32, 0, requests)
+        self.kv_lens = filled(torch.int32, 0, 1 + requests + 1)
+        self.row_lens = filled(torch.int32, _UNWRITTEN, 1 + rows + 2)
+        self.topk = filled(torch.int32, -7, _CTX_ROWS + rows, _TOP_K)
+        # Each rank's no-op rows as its combine took them from the merge, and as a combine computes them.
+        self.merged = filled(torch.bool, True, rows)
+        self.computed = filled(torch.bool, True, rows)
+        # The local Top-K's row lengths: the per-token bounds of verify windows, else the requests' index keys.
+        self.lens = [bounds[:rows] for bounds in self.kv_bounds] if self.spec else self.gen_lens
+        seq_lens = torch.tensor([4] + [next_n] * requests, dtype=torch.int32, device="cuda")
+        self.metadata = [
+            bare(
+                K31HelixDSAMetadata,
+                mapping=SimpleNamespace(cp_rank=rank),
+                enable_helix=True,
+                num_contexts=1,
+                num_generations=requests,
+                num_seqs=1 + requests,
+                helix_key_shard_next_n=next_n,
+                _helix_spec_tokens_valid=self.spec,
+                helix_kv_bounds=self.kv_bounds[rank],
+                kv_lens_cuda=self.kv_lens[rank],
+                seq_lens_cuda=seq_lens,
+                gen_indexer_kv_lens_cuda_runtime=self.gen_lens[rank],
+                _helix_num_rows=1 + rows,
+                _helix_rows_set=False,
+                helix_row_kv_lens_cuda=self.row_lens[rank],
+                kv_cache_manager=SimpleNamespace(get_indexer_k_cache_buffers=lambda layer: None),
+                indexer_k_cache_block_offsets=torch.zeros(1 + requests, 1, dtype=torch.int32),
+                scheduler_metadata_buffer=None,
+            )
+            for rank in range(_WORLD)
+        ]
+        self.indexer = SimpleNamespace(layer_idx=0)
+        self.q = torch.zeros(_CTX_ROWS + rows, 2, 4)
+        self.weights = torch.zeros(_CTX_ROWS + rows, 2)
+
+        def counted(name, launch):
+            def count(*args):
+                self.launched[name] += 1
+                return launch(*args)
+
+            return count
+
+        # After the workspaces are built: the launches that compile the GVR's shapes do not count.
+        for name, attr in (("gvr", "indexer_topk_decode_gvr"), ("radix", "rubin_topk_decode_cute")):
+            monkeypatch.setattr(helix, attr, counted(name, getattr(helix, attr)))
+        monkeypatch.setattr(
+            helix, "_helix_key_shard", lambda metadata, top_k: self.shards[metadata.mapping.cp_rank]
+        )
+        monkeypatch.setattr(
+            helix,
+            "_helix_local_topk_long",
+            lambda metadata: self.kernels[metadata.mapping.cp_rank] is _gvr,
+        )
+        # The scores are in the workspace already, and the ranks of one process cannot wait for each other's push.
+        monkeypatch.setattr(helix, "cute_dsl_fp8_paged_mqa_logits", lambda *args: None)
+        monkeypatch.setattr(helix, "rubin_dsa_key_shard_sync", lambda ws: None)
+        monkeypatch.setattr(
+            helix,
+            "rubin_dsa_key_shard_merge",
+            lambda *args, **kwargs: self.merges.append((args, kwargs)),
+        )
+
+    def load(self, gen, shift: int = 0):
+        """A new step of every rank: the scores, the local Top-K's row lengths and the bounds the combine compares.
+        Those are the same per-token bounds on verify windows. On one row per request they are the requests' local
+        KV lengths, here unlike the index keys' on two rows, so that either half of a no-op row shows alone: a
+        request without local KV whose row keeps keys, and one with local KV whose row has no index key."""
+        cpu_lens = _noop_lens(gen, shift)
+        scores = _group_scores(cpu_lens, gen, skew=1)
+        _load(self.workspaces, self.lens, scores, cpu_lens)
+        if self.spec:
+            return scores, cpu_lens, cpu_lens
+        cpu_bounds = [row_lens.clone() for row_lens in cpu_lens]
+        for kv_lens, bounds in zip(self.kv_lens, cpu_bounds):
+            bounds[(5 + shift) % _NOOP_ROWS] = 0
+            bounds[(6 + shift) % _NOOP_ROWS] = 7
+            kv_lens[1 : 1 + _NOOP_ROWS].copy_(bounds)
+        return scores, cpu_lens, cpu_bounds
+
+    def reset(self) -> None:
+        """Overwrite whatever a step writes: a step that left any of it unwritten shows."""
+        for out, row_lens, shard, merged, computed in zip(
+            self.topk, self.row_lens, self.shards, self.merged, self.computed
+        ):
+            out.fill_(-7)
+            row_lens.fill_(_UNWRITTEN)
+            for noop_rows in (shard.noop_rows, merged, computed):
+                noop_rows.fill_(True)
+        self.launched.update(gvr=0, radix=0)
+
+    def step(self, kernels) -> None:
+        """A step of the group with each rank's local Top-K on ``kernels``: every rank's call, then every rank's
+        merge; then each rank's no-op rows as its combine takes them from the merge (the workspace's rows, with no
+        launch), and as a second combine computes them from the step's bounds and kept counts. Both are copied
+        out, on the step's stream."""
+        self.kernels = kernels
+        rows = _NOOP_ROWS
+        for metadata, out in zip(self.metadata, self.topk):
+            assert helix._helix_key_shard_top_k(
+                self.indexer, 8, metadata, self.q, self.weights, out, _CTX_ROWS, rows
+            )
+        for args, kwargs in self.merges:
+            assert kwargs == dict(failing_only=True)
+            merge_op(*args, **kwargs)
+        self.merges.clear()
+        for metadata, shard, merged, computed in zip(
+            self.metadata, self.shards, self.merged, self.computed
+        ):
+            taken = helix.helix_combine_noop_rows(metadata, rows)
+            assert taken.data_ptr() == shard.noop_rows.data_ptr() and taken.shape == (rows,)
+            assert taken.dtype == torch.bool and taken.is_contiguous()
+            merged.copy_(taken)
+            again = helix.helix_combine_noop_rows(metadata, rows)
+            assert again.data_ptr() != shard.noop_rows.data_ptr() and again.shape == (rows,)
+            computed.copy_(again)
+
+    def check(self, scores, cpu_lens, cpu_bounds, why: str) -> None:
+        """Every rank's rows, kept counts and no-op rows equal the merge reference's, and the merge's no-op rows
+        the combine's own; the step holds every kind of row."""
+        torch.cuda.synchronize()
+        rows, kinds = _NOOP_ROWS, set()
+        for rank in range(_WORLD):
+            want_rows, want_counts, want_noop = merge_op.reference(
+                scores, cpu_lens, rank, _TOP_K, cpu_bounds[rank]
+            )
+            out, row_lens = self.topk[rank].cpu(), self.row_lens[rank].cpu()
+            assert torch.equal(out[_CTX_ROWS:], want_rows), f"{why}, rank {rank}: rows"
+            assert torch.equal(row_lens[1 : 1 + rows], want_counts), f"{why}, rank {rank}: counts"
+            unwritten = torch.cat([row_lens[:1], row_lens[1 + rows :]])
+            assert bool((out[:_CTX_ROWS] == -7).all()) and bool((unwritten == _UNWRITTEN).all()), (
+                f"{why}, rank {rank}: wrote outside the generation rows"
+            )
+            merged, computed = self.merged[rank].cpu(), self.computed[rank].cpu()
+            assert torch.equal(merged, computed), (
+                f"{why}, rank {rank}: the merge's no-op rows are not the combine's"
+            )
+            assert torch.equal(merged, want_noop), f"{why}, rank {rank}: no-op rows"
+            kinds |= set(zip((cpu_bounds[rank] == 0).tolist(), (want_counts == 0).tolist()))
+        # (no local KV within the bound, nothing kept): rows that keep keys, rows of local KV whose Top-K kept
+        # nothing, rows of neither; and where the bounds are not the index keys' lengths, rows without local KV
+        # that keep keys.
+        want_kinds = {(False, False), (False, True), (True, True)}
+        if not self.spec:
+            want_kinds.add((True, False))
+        assert kinds == want_kinds, f"{why}: the step's kinds of rows"
+        assert self.workspaces[0].state.tolist()[3] == 0, (
+            f"{why}: a merge waited out its spin bound"
+        )
+
+
+@on_gpu
+@pytest.mark.parametrize("step", list(_NOOP_STEPS), ids=list(_NOOP_STEPS))
+def test_the_merge_writes_the_no_op_rows_the_combine_computes(monkeypatch, step):
+    """Through the step's own call, the merge writes the Helix combine's no-op rows beside the kept counts and the
+    call's combine takes them: bit for bit the rows a combine computes from the same step's bounds and counts, as
+    every combine did before and every later one still does, with either local Top-K kernel and with ranks on
+    different kernels. One step holds rows without local KV, rows whose Top-K kept nothing of the rank's KV, rows
+    of both and rows that keep keys."""
+    group = _HookGroup(monkeypatch, _NOOP_STEPS[step])
+    state = group.load(torch.Generator().manual_seed(40 + group.next_n))
+    for name, kernels in _GROUP_KERNELS.items():
+        group.reset()
+        group.step(kernels)
+        group.check(*state, name)
+        gvr = sum(kernel is _gvr for kernel in kernels)
+        assert group.launched == {"gvr": gvr, "radix": _WORLD - gvr}, name
+
+
+@on_gpu
+@pytest.mark.parametrize("step", list(_NOOP_STEPS), ids=list(_NOOP_STEPS))
+def test_a_captured_step_replays_the_no_op_rows(monkeypatch, step):
+    """A decode graph holds the merge's launch ahead of whatever reads its no-op rows, at the workspace's address:
+    every replay writes the rows of the step it then holds, which are the rows a combine computes from it."""
+    group = _HookGroup(monkeypatch, _NOOP_STEPS[step])
+    gen = torch.Generator().manual_seed(50 + group.next_n)
+    kernels = _GROUP_KERNELS["ranks on different kernels"]
+    # An eager step first, as the engine's warm-up runs one ahead of every capture.
+    state = group.load(gen)
+    group.reset()
+    group.step(kernels)
+    group.check(*state, "eager")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        group.step(kernels)
+    for shift in (0, 1, 6):
+        if shift:
+            state = group.load(gen, shift)
+        group.reset()
+        graph.replay()
+        group.check(*state, f"replay, rows moved by {shift}")

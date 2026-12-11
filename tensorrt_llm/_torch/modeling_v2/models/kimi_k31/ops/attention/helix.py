@@ -169,6 +169,30 @@ def helix_gen_zero_kv_mask(
     )
 
 
+def helix_gen_zero_kv_bounds(
+    attn_metadata: AttentionMetadata, num_tokens: int
+) -> Optional[torch.Tensor]:
+    """The int32 rank-local KV bound of each of the ``num_tokens`` generation rows, where one tensor of the step's
+    metadata holds them row by row: ``helix_gen_zero_kv_mask`` is then ``bounds == 0``, value for value.
+
+    The per-token bounds of verify groups, as that mask reads them; else, on a step of one row per generation
+    request (``num_tokens`` rows of as many requests, each of which has a row), the requests' local KV lengths.
+    None where the mask is an expansion over several rows per request, or absent.
+    """
+    helix_kv_bounds = getattr(attn_metadata, "helix_kv_bounds", None)
+    if helix_kv_bounds is not None and getattr(attn_metadata, "_helix_spec_tokens_valid", False):
+        return helix_kv_bounds[:num_tokens]
+    kv_lens = getattr(attn_metadata, "kv_lens_cuda", None)
+    if (
+        kv_lens is None
+        or getattr(attn_metadata, "seq_lens_cuda", None) is None
+        or num_tokens != attn_metadata.num_generations
+    ):
+        return None
+    start = attn_metadata.num_contexts
+    return kv_lens[start : start + num_tokens]
+
+
 def _helix_sanitize_empty_kv(
     partial_o: torch.Tensor,
     softmax_stats: torch.Tensor,
@@ -467,7 +491,16 @@ def _setup_helix_mappings(
 
 def helix_combine_noop_rows(metadata, rows: int) -> Optional[torch.Tensor]:
     """The bool mask of the ``rows`` generation rows this CP rank contributes nothing to in the Helix combine, or
-    None where the step has no such mask: this rank's zero-KV rows and the rows whose Top-K kept nothing."""
+    None where the step has no such mask: this rank's zero-KV rows and the rows whose Top-K kept nothing.
+
+    Where the Top-K merge of the attention call under way wrote those rows beside its kept counts, the mask is the
+    merge's (``take_helix_noop_rows``: the same values, with no launch here); else it is computed from the step's
+    bounds and the rows' kept counts."""
+    take = getattr(metadata, "take_helix_noop_rows", None)
+    if take is not None:
+        merged = take(rows)
+        if merged is not None:
+            return merged
     empty = helix_gen_zero_kv_mask(metadata, rows)
     sparse_empty = getattr(metadata, "helix_sparse_empty_rows", None)
     if sparse_empty is not None:
@@ -1284,15 +1317,19 @@ class _HelixKeyShard:
     every DSA layer's call reuses, the step shapes every rank has pushed once (``synced``), the step sizes, in
     generation rows, whose local Top-K the group runs on the deterministic GVR kernel for long requests
     (``gvr_shapes``, :func:`_key_shard_gvr_shapes`: the same on every rank) and those of them this rank compiled
-    the GVR for (``gvr_rows``, :func:`_key_shard_gvr_rows`: a step of any other size launches the radix kernel)."""
+    the GVR for (``gvr_rows``, :func:`_key_shard_gvr_rows`: a step of any other size launches the radix kernel),
+    and the rows the merge writes the Helix combine's no-op rows of a call into (``noop_rows``, bool, one per
+    workspace row: allocated with the workspace, so outside CUDA graph capture and at one address for every
+    graph of the group)."""
 
-    __slots__ = ("ws", "synced", "gvr_shapes", "gvr_rows")
+    __slots__ = ("ws", "synced", "gvr_shapes", "gvr_rows", "noop_rows")
 
     def __init__(self, ws) -> None:
         self.ws = ws
         self.synced: set = set()
         self.gvr_shapes: frozenset = _key_shard_gvr_shapes(ws)
         self.gvr_rows: frozenset = _key_shard_gvr_rows(ws, self.gvr_shapes)
+        self.noop_rows = torch.empty(ws.rows_max, dtype=torch.bool, device=ws.local_topk.device)
 
 
 def _key_shard_gvr_shapes(ws) -> frozenset:
@@ -1581,6 +1618,13 @@ def _helix_key_shard_top_k(
     as the row's token-sparse MLA length. The merge orders candidates by score, then by global token index, so the
     kept set is the one :func:`_helix_decode_top_k` keeps wherever a row's scores at the Top-K boundary differ.
 
+    The same launch writes the rows this rank contributes nothing to in the Helix combine (no local KV within the
+    row's bound, or nothing kept), where one tensor holds the bounds (:func:`helix_gen_zero_kv_bounds`): the values
+    :func:`helix_combine_noop_rows` computes from those bounds and counts, which the call's combine then takes in
+    place of computing them. The merge stores a row's flag right after its count and does not release the next
+    launch early, so whatever reads the counts (the attention, launched after this call on the same stream) and
+    whatever follows it (the combine) finds both written; a decode CUDA graph holds the launches in that order.
+
     A step takes it when its metadata says so (``helix_key_shard_next_n``, decided on the host before the step) and
     a request's rows score as one tile (``max_next_n``, fixed with the hook). Every CP rank decides the same way, so
     the pushes and merges pair up. The first eager step of a shape waits for every rank's push before its merge
@@ -1642,14 +1686,16 @@ def _helix_key_shard_top_k(
     if shape not in shard.synced and not torch.cuda.is_current_stream_capturing():
         rubin_dsa_key_shard_sync(ws)
         shard.synced.add(shape)
+    counts = metadata.helix_sparse_row_lens_dest(num_gen_tokens)
+    # Where one tensor bounds the rows' local KV, the merge also writes the Helix combine's no-op rows beside the
+    # counts, (bound == 0) | (kept count == 0), and the call's combine takes them (``helix_combine_noop_rows``).
+    zero_kv = None if counts is None else helix_gen_zero_kv_bounds(metadata, num_gen_tokens)
+    noop_rows = None if zero_kv is None else shard.noop_rows[:num_gen_tokens]
     rubin_dsa_key_shard_merge(
-        topk_indices_buffer[rows],
-        metadata.helix_sparse_row_lens_dest(num_gen_tokens),
-        None,
-        None,
-        ws,
-        failing_only=True,
+        topk_indices_buffer[rows], counts, zero_kv, noop_rows, ws, failing_only=True
     )
+    if noop_rows is not None:
+        metadata.hand_helix_noop_rows(noop_rows)
     return True
 
 
