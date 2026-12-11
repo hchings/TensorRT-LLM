@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -23,6 +25,10 @@ class HelixPagedLatentPrepare(OpWrapper):
     Global page ``g`` lives on rank ``g % cp_size`` as local page ``g // cp_size``: the context latents of this step
     go to rank-local columns, the store mask is -1 on other ranks' positions, and ``num_ctx`` is capped at
     ``capacity * cp_size - block_size``. ``ctx_len`` and ``seq_lens_cuda`` are updated in place as there.
+
+    ``position_offset`` (the unified draft cache's ``[slots]`` int64 history position offsets) is updated in
+    place too: a live slot's offset takes what the ``max_ctx`` cap drops from its advanced length,
+    ``max(ctx_len + num_accepted - max_ctx, 0)`` with the length read before it advances; the dummy slot's stays.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
@@ -40,7 +46,8 @@ class HelixPagedLatentPrepare(OpWrapper):
     The K3.1 DFlash worker calls it once per generation step under Helix context parallelism
     (``UnifiedDraftCacheWorkerMixin._prepare_helix_paged_latent_gen_inputs``), on every CP rank with the rank's own
     block tables; without Helix the worker runs the engine's kernel. One Triton program for the whole batch,
-    integer arithmetic only, CUDA-graph capturable; it compiles on first use per (page, block, width, CP) shape.
+    integer arithmetic only, CUDA-graph capturable; it compiles on first use per (page, block, width, CP) shape
+    and per use of the position offsets.
     """
 
     def __call__(
@@ -61,6 +68,7 @@ class HelixPagedLatentPrepare(OpWrapper):
         width: int,
         cp_size: int,
         cp_rank: int,
+        position_offset: Optional[torch.Tensor] = None,
     ) -> PagedLatentPrepare:
         return _helix_paged_latent_prepare(
             num_accepted_tokens,
@@ -79,6 +87,7 @@ class HelixPagedLatentPrepare(OpWrapper):
             width,
             cp_size,
             cp_rank,
+            position_offset,
         )
 
     def reference(
@@ -99,6 +108,7 @@ class HelixPagedLatentPrepare(OpWrapper):
         width: int,
         cp_size: int,
         cp_rank: int,
+        position_offset: Optional[torch.Tensor] = None,
     ) -> PagedLatentPrepare:
         """The same outputs and in-place updates with torch ops."""
         rows = torch.arange(first_row, first_row + slots.shape[0], device=slots.device)
@@ -121,6 +131,9 @@ class HelixPagedLatentPrepare(OpWrapper):
         flag = (torch.arange(width, device=slots.device) < nacc[:, None]).to(torch.int8)
         flag = torch.where(gpage % cp_size == cp_rank, flag, -1).to(torch.int8)
         new_len = torch.where(slot == dummy_slot, 0, now)
+        if position_offset is not None:
+            dropped = (old + nacc - max_ctx).clamp_min(0)
+            position_offset.index_add_(0, slot, torch.where(slot == dummy_slot, 0, dropped))
         ctx_len[slot] = new_len
         ctx_len[dummy_slot] = 0
         num_ctx = torch.minimum(new_len, (capacity * cp_size - block_size).clamp_min(0))
