@@ -5,9 +5,13 @@
 Global page ``g`` of a request lives on CP rank ``g % CP_SIZE`` as its local page ``g // CP_SIZE``
 (``ops/spec/helix_draft_shard.py``). The preparation gives other ranks' positions store flag -1, the store
 leaves those slots untouched, and the advertised context is capped at ``capacity * CP_SIZE - BLOCK_SIZE``.
+With the unified draft cache's position offsets, what the ``max_ctx`` cap drops from a slot's advanced
+length moves the slot's offset in the same launch.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 import torch
 import triton
@@ -48,6 +52,7 @@ def _helix_paged_latent_prepare_kernel(
     blk_seq_lens_ptr,
     blk_kv_bounds_ptr,
     rebase_ptr,
+    position_offset_ptr,
     num_gens,
     first_row,
     dummy_slot,
@@ -57,6 +62,7 @@ def _helix_paged_latent_prepare_kernel(
     BLOCK_SIZE: tl.constexpr,
     WIDTH: tl.constexpr,
     CP_SIZE: tl.constexpr,
+    HAS_POSITION_OFFSET: tl.constexpr,
     BLOCK_G: tl.constexpr,
     BLOCK_W: tl.constexpr,
 ):
@@ -102,8 +108,14 @@ def _helix_paged_latent_prepare_kernel(
     store = tl.where(gpage % CP_SIZE == cp_rank, store, -1)
     tl.store(store_mask_ptr + flat, store, mask=wmask)
 
-    # Advance the context length; the shared dummy slot stays empty.
+    # Advance the context length; the shared dummy slot stays empty. What the max_ctx cap drops from a slot's
+    # advanced length moves its position offset instead; the dummy slot's stays.
     new_len = tl.where(slot == dummy_slot, 0, now)
+    if HAS_POSITION_OFFSET:
+        live = gm & (slot != dummy_slot)
+        offset = tl.load(position_offset_ptr + slot, mask=live, other=0)
+        dropped = tl.maximum(old + nacc - max_ctx, 0)
+        tl.store(position_offset_ptr + slot, offset + dropped, mask=live)
     # Every lane has read its old length before any lane writes a new one.
     tl.debug_barrier()
     tl.store(ctx_len_ptr + slot, new_len, mask=gm)
@@ -157,8 +169,14 @@ def helix_paged_latent_prepare(
     width: int,
     cp_size: int,
     cp_rank: int,
+    position_offset: Optional[torch.Tensor] = None,
 ) -> PagedLatentPrepare:
-    """``dflash_paged_latent_prepare`` of ``speculative/spec_tail_kernels.py`` on CP rank ``cp_rank`` of ``cp_size``."""
+    """``dflash_paged_latent_prepare`` of ``speculative/spec_tail_kernels.py`` on CP rank ``cp_rank`` of ``cp_size``.
+
+    ``position_offset``: the unified draft cache's ``[slots]`` int64 history position offsets. In place, a live
+    slot's offset takes what the ``max_ctx`` cap drops from its advanced length,
+    ``max(ctx_len + num_accepted - max_ctx, 0)`` with the length read before it advances.
+    """
     num_gens = slots.shape[0]
     device = ctx_len.device
     i64 = dict(dtype=torch.int64, device=device)
@@ -192,6 +210,8 @@ def helix_paged_latent_prepare(
         block_tables.shape[1],
         seq_lens_cuda,
         *out,
+        # Not read without the offsets: any int64 tensor stands in.
+        ctx_len if position_offset is None else position_offset,
         num_gens,
         first_row,
         dummy_slot,
@@ -201,6 +221,7 @@ def helix_paged_latent_prepare(
         BLOCK_SIZE=block_size,
         WIDTH=width,
         CP_SIZE=cp_size,
+        HAS_POSITION_OFFSET=position_offset is not None,
         BLOCK_G=triton.next_power_of_2(num_gens),
         BLOCK_W=triton.next_power_of_2(max(width, block_size)),
         num_warps=4,
