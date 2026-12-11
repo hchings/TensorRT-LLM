@@ -16,6 +16,7 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
@@ -1982,8 +1983,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int64,
                 out=self.host_gen_cached_token_indptr[1 : self.num_generations + 1],
             )
-            self.gen_cached_token_indptr[: self.num_generations + 1].copy_(
-                self.host_gen_cached_token_indptr[: self.num_generations + 1], non_blocking=True
+            # The forward is the first reader of the generation index pointers.
+            step_inputs.copy_metadata_(
+                self.gen_cached_token_indptr[: self.num_generations + 1],
+                self.host_gen_cached_token_indptr[: self.num_generations + 1],
             )
             # generation kv indptr
             torch.cumsum(
@@ -1992,8 +1995,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int64,
                 out=self.host_gen_kv_indptr[1 : self.num_generations + 1],
             )
-            self.gen_kv_indptr[: self.num_generations + 1].copy_(
-                self.host_gen_kv_indptr[: self.num_generations + 1], non_blocking=True
+            step_inputs.copy_metadata_(
+                self.gen_kv_indptr[: self.num_generations + 1],
+                self.host_gen_kv_indptr[: self.num_generations + 1],
             )
         else:
             self.max_gen_seq_len = 0
@@ -2004,7 +2008,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.host_req_idx_per_token.numpy()[: self.num_tokens] = np.repeat(
             np.arange(self.num_seqs, dtype=np.int32), self.seq_lens.numpy()
         )
-        self.req_idx_per_token[: self.num_tokens].copy_(
+        # The forward is the first reader of the request indices.
+        step_inputs.copy_metadata_(
+            self.req_idx_per_token[: self.num_tokens],
             self.host_req_idx_per_token[: self.num_tokens],
-            non_blocking=True,
         )

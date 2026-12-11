@@ -4,6 +4,7 @@
 
 import pickle
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -25,6 +26,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
     DSACacheManagerV2,
     is_dsa_cache_manager,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31 import runtime as k31_runtime
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_cache import (
     is_dsa_cache_manager as is_k31_dsa_cache_manager,
 )
@@ -43,6 +45,8 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
     K31ConversationPrefixADPRouter,
     K31CountFirstAdmission,
     K31DeltaRequestBroadcaster,
+    K31StepInputPack,
+    with_k31_step_input_pack,
 )
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
 from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
@@ -272,6 +276,41 @@ def test_request_broadcaster_prompt_delta_cache_exact_and_shrinks_wire_payload(
     assert sent_sizes[-1] < 8_000
     for item, expected in zip(received, (third, fourth), strict=True):
         np.testing.assert_array_equal(item.request.get_input_token_ids_array(), expected)
+
+
+def test_the_family_hooks_arm_no_step_input_pack() -> None:
+    assert not K31_RUNTIME_HOOKS.pack_step_inputs
+    assert K31_RUNTIME_HOOKS.step_input_pack_factory is None
+    assert not K31_RUNTIME_HOOKS.pack_spec_rng_uploads
+
+
+def test_a_target_arms_the_family_step_input_pack(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TRTLLM_K31_STEP_INPUT_PACK", raising=False)
+    hooks = with_k31_step_input_pack(K31_RUNTIME_HOOKS)
+    assert hooks.pack_step_inputs and hooks.pack_spec_rng_uploads
+    assert hooks.step_input_pack_factory is K31StepInputPack
+    # The engine issues it after the step's input preparation, and it is the only difference.
+    assert K31StepInputPack.issue_after_prepare
+    assert hooks.request_broadcaster_cls is K31_RUNTIME_HOOKS.request_broadcaster_cls
+    assert hooks.executor_events is K31_RUNTIME_HOOKS.executor_events
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", " off "])
+def test_a_launch_can_keep_the_copies_direct(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("TRTLLM_K31_STEP_INPUT_PACK", value)
+    assert with_k31_step_input_pack(K31_RUNTIME_HOOKS) is K31_RUNTIME_HOOKS
+
+
+def test_only_the_helix8_mxfp4_target_arms_the_step_input_pack() -> None:
+    """Each target arms the pack once its own input preparation is covered by a run of steps with and without
+    it (the helix8 target's is ``test_modeling_v2_helix8_step_input_pack.py``)."""
+    family = Path(k31_runtime.__file__).parent
+    armed = sorted(
+        path.parent.name
+        for path in family.glob("*/modeling.py")
+        if "with_k31_step_input_pack(" in path.read_text(encoding="utf-8")
+    )
+    assert armed == ["kimi_k31_pro_mxfp4__sm_103__helix8"]
 
 
 def _conversation_probe_exchange(dist, manager, request_ids, depths):

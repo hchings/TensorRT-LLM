@@ -588,7 +588,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.vision.moonvit_rope_2d 
     moonvit_rope_angles,
     moonvit_rope_table,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_RUNTIME_HOOKS
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+    K31_RUNTIME_HOOKS,
+    with_k31_step_input_pack,
+)
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     find_input_mm_embeds,
     get_multimodal_embeddings,
@@ -9391,9 +9394,11 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
 
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
-    # The family's hybrid KDA + MLA + DSA cache manager, and the engine attention backend class that declares the
-    # Helix DSA metadata.
-    runtime_hooks = replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31HelixDSABackend)
+    # The family's hybrid KDA + MLA + DSA cache manager, the engine attention backend class that declares the
+    # Helix DSA metadata, and the family's pack of a decode step's small input copies.
+    runtime_hooks = with_k31_step_input_pack(
+        replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31HelixDSABackend)
+    )
 
     def __init__(
         self,

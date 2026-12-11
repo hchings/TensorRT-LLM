@@ -49,19 +49,40 @@ wait, so per-step device flags can be tagged with it instead of being cleared be
 With ``prologue_op`` (``RuntimeHooks.pack_prologue_op``, on top of ``early_copy``) the prologue is the model's one
 launch, ``prologue_op(gdev, epoch, MAX_DESC)``, in place of the two scatter launches and the header fill: it writes the
 same bytes, zeroes the same header and increments the epoch the same once per replay (and once at warm-up).
+
+A pack issued after input preparation (``issue_after_prepare``, a model's own pack) also takes the uploads routed
+through ``copy_metadata_`` and ``index_copy_metadata_``. Device work of the input preparation that reads or writes
+one of its staged destinations calls ``flush_metadata`` first, which issues what the pack holds and keeps it open.
+
+Check mode (``TLLM_DEVICE_COPY_CHECK=1`` or ``TLLM_DEBUG_MODE=1``, the switch of ``device_copy``) covers part of that
+contract on such a pack, at the cost of a device synchronization per issue. It does these three things and no more:
+
+* Every staged host copy's destination is filled with a poison byte at the call. Device work that reads it ahead of
+  the issue then computes on garbage. Nothing raises for that: it shows only where the outputs are compared.
+* A destination that no longer holds the poison when the pack is issued was written by device work between the call
+  and the issue, and that raises. A writer that stores the poison byte itself is not seen.
+* A reader that names what it reads with ``expect_issued`` raises while a staged host copy into it is pending. Only
+  the sites that call it are covered (the DSA indexer's expanded schedule).
+
+Staged device-to-device copies are not poisoned, and the values that land are never compared with their sources:
+the byte-for-byte tests of the converted sites do that. The stock pack and an engine with no pack are not checked.
 """
 
 from __future__ import annotations
 
 import contextlib
 from contextvars import ContextVar
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional, Sequence
 
 import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.pyexecutor.device_copy import CHECK_ENV, CHECK_MODE
 from tensorrt_llm._utils import prefer_pinned
+
+# Byte written into a staged host copy's destination in check mode (the byte ``device_copy`` writes).
+_POISON = 0xA5
 
 
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
@@ -128,6 +149,16 @@ def _disjoint(ranges: list[tuple[int, int]]) -> bool:
             return False
         end = start + nbytes
     return True
+
+
+def _byte_range(t: torch.Tensor) -> tuple[int, int]:
+    """[first, last + 1) device bytes ``t`` covers."""
+    if t.numel() == 0:
+        return (t.data_ptr(), t.data_ptr())
+    if t.is_contiguous():
+        return (t.data_ptr(), t.data_ptr() + t.numel() * t.element_size())
+    span = sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) + 1
+    return (t.data_ptr(), t.data_ptr() + span * t.element_size())
 
 
 def _parallel_ok(h2d: list[tuple[int, int, int]], d2d: list[tuple[int, int, int]]) -> bool:
@@ -227,6 +258,10 @@ class StepInputPack:
         self.staged: list[torch.Tensor] = []
         self._graph_staged: list[torch.Tensor] = []
         self.used = self.data_start
+        # Check mode (see the module docstring), only for a pack issued after input preparation; the destinations
+        # poisoned since the last issue.
+        self.check = CHECK_MODE and self.issue_after_prepare
+        self.poisoned: list[torch.Tensor] = []
         if parallel_scatter:
             if not cpp_scatter:
                 self._warm_up(device)
@@ -323,6 +358,7 @@ class StepInputPack:
         self.h2d.clear()
         self.d2d.clear()
         self.staged.clear()
+        self.poisoned.clear()
         self.used = self.data_start
 
     def stage(self, dst: torch.Tensor, src: torch.Tensor) -> bool:
@@ -354,6 +390,8 @@ class StepInputPack:
                 self.h2d.append((base + row * row_stride, offset + row * row_bytes, row_bytes))
             self.staged.append(dst)
             self.used = offset + nbytes
+            if self.check:
+                self._poison(dst)
             return True
         if len(self.h2d) + len(self.d2d) >= self.MAX_DESC:
             return False
@@ -362,6 +400,59 @@ class StepInputPack:
             self.staged += (dst, src)
             return True
         return False
+
+    def stage_index_copy(
+        self, dst: torch.Tensor, slots: Sequence[int], values: torch.Tensor
+    ) -> bool:
+        """Stage ``dst.index_copy_(0, slots, values)`` for distinct ``slots`` of a contiguous 1-D device ``dst`` and
+        host ``values`` (one per slot) as one host copy per slot; False (nothing staged) when it cannot take them."""
+        count = len(slots)
+        if (
+            not dst.is_cuda
+            or dst.dim() != 1
+            or not dst.is_contiguous()
+            or values.device.type != "cpu"
+            or values.numel() != count
+        ):
+            return False
+        size = dst.element_size()
+        offset = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN
+        if (
+            offset + count * size > self.CAPACITY
+            or len(self.h2d) + len(self.d2d) + count > self.MAX_DESC
+        ):
+            return False
+        if count == 0:
+            return True
+        src = values.to(dst.dtype).contiguous()
+        self.host[self.parity][offset : offset + count * size].copy_(src.view(-1).view(torch.uint8))
+        base = dst.data_ptr()
+        for i, slot in enumerate(slots):
+            self.h2d.append((base + int(slot) * size, offset + i * size, size))
+            if self.check:
+                self._poison(dst[int(slot) : int(slot) + 1])
+        self.staged.append(dst)
+        self.used = offset + count * size
+        return True
+
+    def _poison(self, dst: torch.Tensor) -> None:
+        dst.view(torch.uint8).fill_(_POISON)
+        self.poisoned.append(dst)
+
+    def pending(self, t: torch.Tensor) -> bool:
+        """Check mode: whether a staged, not yet issued host copy writes any byte of ``t``."""
+        lo, hi = _byte_range(t)
+        return any(lo < end and start < hi for start, end in map(_byte_range, self.poisoned))
+
+    def _verify(self) -> None:
+        """Check mode: no device work wrote a staged host copy's destination between its call and this issue."""
+        for dst in self.poisoned:
+            if not bool(dst.view(torch.uint8).eq(_POISON).all()):
+                raise RuntimeError(
+                    f"{CHECK_ENV}: a destination of a packed step-input copy ({tuple(dst.shape)} {dst.dtype}) was "
+                    "written between the copy and the pack's issue; that writer needs flush_metadata() before it, "
+                    "or the copy must not join the pack"
+                )
 
     def flush(self, in_graph: bool = False) -> None:
         """Issue the pack. ``in_graph``: the next replay is of a graph captured with ``capture_prologue``."""
@@ -380,6 +471,8 @@ class StepInputPack:
             self.quiesce_graph_window()
         if not self.h2d and not self.d2d:
             return
+        if self.check:
+            self._verify()
         host = self.host[self.parity]
         desc = [len(self.h2d), len(self.d2d)] + [
             value for copy in self.h2d + self.d2d for value in copy
@@ -434,6 +527,10 @@ class StepInputPack:
 
     def discard(self) -> None:
         """Close the pack without issuing it (its step failed)."""
+        # Check mode: the destination of a dropped host copy keeps the poison byte, since the copy never lands. A
+        # drafter slot whose request left in the failed step then holds the poison until a request binds the slot,
+        # which writes it; until then the slot belongs to no request. (The slots of the step's own requests are
+        # written when those requests leave.)
         self.open = False
         self._clear()
 
@@ -494,8 +591,77 @@ def copy_metadata_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     return dst.copy_(src, non_blocking=True)
 
 
+def index_copy_metadata_(dst: torch.Tensor, slots: Sequence[int], values: torch.Tensor) -> bool:
+    """``dst.index_copy_(0, slots, values)`` for distinct ``slots`` of a contiguous 1-D device ``dst`` and host
+    ``values``, deferred into an open pack issued after input preparation as one copy per slot.
+
+    The same staging contract as ``copy_metadata_`` applies. False with a replay pack, with no open pack, during a
+    graph capture, or when the pack cannot take the slots: the caller then scatters on the device. In that last case
+    the pack is issued first and reopened, as ``copy_`` does for a copy it cannot stage, so the caller's scatter
+    lands after every copy staged before it (a slot's earlier staged write does not overwrite it).
+    """
+    pack = _active.get()
+    if (
+        pack is None
+        or not pack.open
+        or not pack.issue_after_prepare
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    if pack.stage_index_copy(dst, slots, values):
+        return True
+    if pack.h2d or pack.d2d:
+        # Keep the order: everything staged so far lands before the caller's scatter, and the copies after it pack
+        # again.
+        pack.flush()
+        pack.begin()
+    return False
+
+
+def flush_metadata() -> None:
+    """Issue what an open pack issued after input preparation holds, and keep it open.
+
+    Call it before device work of the input preparation that reads or writes a destination of an earlier ``copy_``,
+    ``copy_metadata_`` or ``index_copy_metadata_`` of the step. Nothing happens with a replay pack, with no open pack,
+    or when the pack holds no copy.
+    """
+    pack = _active.get()
+    if pack is not None and pack.open and pack.issue_after_prepare and (pack.h2d or pack.d2d):
+        pack.flush()
+        pack.begin()
+
+
+def expect_issued(*tensors: torch.Tensor) -> None:
+    """Check mode: assert that no packed copy into ``tensors`` is still staged, i.e. the device work that follows
+    reads what the step uploaded.
+
+    Call it only under ``if step_inputs.CHECK_MODE:``; it raises when check mode is off, so an unguarded call cannot
+    add work to the hot path unnoticed. It passes with no pack, and with a pack that is not checked.
+    """
+    if not CHECK_MODE:
+        raise RuntimeError(
+            f"expect_issued is a {CHECK_ENV} assertion; call it under `if step_inputs.CHECK_MODE:`"
+        )
+    pack = _active.get()
+    if pack is None or not pack.check or not pack.open:
+        return
+    for t in tensors:
+        if pack.pending(t):
+            raise RuntimeError(
+                f"{CHECK_ENV}: device work reads a buffer ({tuple(t.shape)} {t.dtype}) that a packed step-input "
+                "copy has not written yet; it needs flush_metadata() before it"
+            )
+
+
 def discard() -> None:
-    """Close the active pack without issuing it (its step failed)."""
+    """Close the active pack without issuing it (its step failed).
+
+    The staged copies never land. An owner that keeps a host mirror of a staged destination has updated the mirror
+    already, so no request of the step may run another step unless such mirrors are reset. The decoder runner's
+    call states what that rests on: the executor fails the step's requests or parks their failure (a request whose
+    KV blocks an unpinned transfer still touches), it keeps parked requests out of the schedule only without
+    pipeline parallelism (``pp_size == 1``), and the one model with a pack issued after preparation asserts that.
+    """
     pack = _active.get()
     if pack is not None:
         pack.discard()

@@ -44,6 +44,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache
     DraftHistoryUpdate,
     StandaloneDraftHistory,
 )
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.speculative.dflash import (
@@ -130,14 +131,16 @@ class UnifiedDraftCacheWorkerMixin:
             return
         slots, vals = zip(*values.items())
         pinned = prefer_pinned()
+        host_vals = torch.tensor(vals, dtype=target.dtype, pin_memory=pinned)
+        # The forward is the first reader of the slots' values.
+        if step_inputs.index_copy_metadata_(target, slots, host_vals):
+            return
         target.index_copy_(
             0,
             torch.tensor(slots, dtype=torch.long, pin_memory=pinned).to(
                 target.device, non_blocking=True
             ),
-            torch.tensor(vals, dtype=target.dtype, pin_memory=pinned).to(
-                target.device, non_blocking=True
-            ),
+            host_vals.to(target.device, non_blocking=True),
         )
 
     def _alloc_ctx_block_tables(self, num_slots: int, max_blocks: int) -> None:
@@ -673,15 +676,15 @@ class UnifiedDraftCacheWorkerMixin:
         if not self._managed_request_ids:
             return restore_rows
         # Each upload owns fresh host storage. PyTorch's pinned allocator defers
-        # recycling it until the asynchronous copy completes.
-        self._managed_snapshot_slots[: len(self._managed_request_ids)].copy_(
+        # recycling it until the asynchronous copy completes. The snapshot after the forward is the first reader.
+        step_inputs.copy_metadata_(
+            self._managed_snapshot_slots[: len(self._managed_request_ids)],
             torch.tensor(
                 [self._req_to_slot[request_id] for request_id in self._managed_request_ids],
                 dtype=torch.long,
                 device="cpu",
                 pin_memory=prefer_pinned(),
             ),
-            non_blocking=True,
         )
         return restore_rows
 
@@ -842,9 +845,10 @@ class UnifiedDraftCacheWorkerMixin:
         table = maybe_pin_memory(table)
         self._ctx_block_tables[:num_seqs].copy_(table, non_blocking=True)
         counts = [self._ctx_kv_manager.get_draft_num_blocks(rid) for rid in request_ids[:num_seqs]]
-        self._ctx_block_counts[:num_seqs].copy_(
+        # The forward is the first reader of the block counts.
+        step_inputs.copy_metadata_(
+            self._ctx_block_counts[:num_seqs],
             torch.tensor(counts, dtype=torch.long, device="cpu", pin_memory=prefer_pinned()),
-            non_blocking=True,
         )
         self._ctx_block_counts_host = counts
         return True

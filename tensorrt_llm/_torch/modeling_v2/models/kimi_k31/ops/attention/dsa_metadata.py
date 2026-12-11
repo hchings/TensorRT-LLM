@@ -79,6 +79,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.get_paged_mqa
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.paged_mqa_schedule import (
     paged_mqa_schedule,
 )
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
@@ -1861,12 +1862,17 @@ class HelixDSAMetadataMixin:
         self.helix_row_prompt_lens_cpu[num_contexts:num_rows].fill_(1)
         self.helix_row_request_types_host[:num_contexts].zero_()
         self.helix_row_request_types_host[num_contexts:num_rows].fill_(1)
-        for dst, src in (
-            (self.helix_row_kv_lens_cuda, self.helix_row_kv_lens_host),
-            (self.helix_row_req_idx_cuda, self.helix_row_req_idx_host),
-            (self.helix_row_prompt_lens_cuda, self.helix_row_prompt_lens_cpu),
-        ):
-            dst[:num_rows].copy_(src[:num_rows], non_blocking=True)
+        # The forward is the first reader of the rows' lengths. The gather below reads their request indices, which
+        # are copied directly.
+        step_inputs.copy_metadata_(
+            self.helix_row_kv_lens_cuda[:num_rows], self.helix_row_kv_lens_host[:num_rows]
+        )
+        self.helix_row_req_idx_cuda[:num_rows].copy_(
+            self.helix_row_req_idx_host[:num_rows], non_blocking=True
+        )
+        step_inputs.copy_metadata_(
+            self.helix_row_prompt_lens_cuda[:num_rows], self.helix_row_prompt_lens_cpu[:num_rows]
+        )
         source = self.kv_cache_block_offsets
         num_pools = min(source.shape[0], self.helix_row_block_offsets.shape[0])
         width = min(source.shape[-1], self.helix_row_block_offsets.shape[-1])
