@@ -69,8 +69,9 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
 * MLA: `K31MLARuntime` over `K31GatedMLA`, which attends through the engine's DSA attention backend
   (`create_helix_attention`) with the family DSA graph ops, the key-sharded decode Top-K and the CP combine
   (`helix_mla_partials`, `helix_mla_combine`), then the output gate, the row-parallel `o_proj` over the TP x CP group
-  and the all-reduce; a generation-only step of up to 24 rows runs the CP exchange, the combine and the V
-  up-projection as one kernel per rank instead (`ops/attention/helix_value`);
+  and the all-reduce; a generation-only step of up to 24 rows (or the row limit of
+  `TRTLLM_K31_HELIX_VALUE_MAX_ROWS`) runs the CP exchange, the combine and the V up-projection as one kernel per
+  rank instead (`ops/attention/helix_value`);
 * DFlash2: the drafter (`DraftModel`), its context latents page-sharded over the CP ranks in the KV cache manager's
   unified draft cache, and the worker that manages them (`K31HelixDFlashWorker` over `K31DFlashWorker`);
 * DSpark: the family's GQA drafter (`ops/spec/dspark_drafter`) with its context rows page-sharded over the CP ranks in
@@ -176,6 +177,16 @@ layer (6144 x 7168 values and their scales), 3.1 GB over the 69 KDA layers; `o_p
 (7168 x 1536), 1.1 GB over the 93 KDA and MLA layers; `q_b`, 29 MB per MLA layer (18432 x 1536), 0.7 GB over the 24
 MLA layers; about 4.9 GB with all three. A step takes the copy or the BF16 weight by its row count, so with a switch
 on a request's output depends on how many rows share its step.
+
+**Opt-in: row limit of the Helix value exchange.** `TRTLLM_K31_HELIX_VALUE_MAX_ROWS=<rows>` (the target's 24 rows
+when unset or 0) sets the generation rows up to which a generation-only step runs the CP exchange, the combine, the
+V up-projection and the output gate as one kernel per rank, from 1 to 96: the rows a launch of this group serves
+with its push-only blocks, and the rows that were measured. Any other value fails the model build. The kernel's
+outputs agree with the separate kernels' up to the rounding points, not bit for bit, so the limit decides which
+steps run on which arithmetic, and a request's output depends on how many rows share its step. The kernel, its
+compiled variants and the group's workspace are the same at every limit. Every rank of the CP group must hold the
+same limit: the ranks compare theirs before the first exchange, at an MLA layer's first generation call outside
+CUDA graph capture, and a group that differs fails there on every rank with the variable's name.
 
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
 sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents, pipeline parallelism, an EP load
@@ -293,6 +304,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import 
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_value import (
     helix_value_exchange,
+    helix_value_group_rows,
     helix_value_rows,
     helix_value_workspace,
 )
@@ -669,9 +681,9 @@ _MXFP8_SWITCH_MAX_ROWS = {
 }
 
 
-def _env_rows(name: str, lo: int, hi: int) -> int:
-    """The row bound the switch ``name`` asks for: 0 (off) when unset, empty or 0, else a row count in ``lo..hi``.
-    Any other value raises, naming the variable."""
+def _env_rows(name: str, lo: int, hi: int, zero: str = "off") -> int:
+    """The row bound the switch ``name`` asks for: 0 when unset, empty or 0 (``zero`` says what the switch then
+    does, for the error text), else a row count in ``lo..hi``. Any other value raises, naming the variable."""
     raw = os.environ.get(name, "").strip()
     if not raw or raw == "0":
         return 0
@@ -680,7 +692,7 @@ def _env_rows(name: str, lo: int, hi: int) -> int:
     except ValueError:
         rows = lo - 1
     if not lo <= rows <= hi:
-        raise ValueError(f"{name}={raw!r}: expected 0 (off) or a row bound in {lo}..{hi}")
+        raise ValueError(f"{name}={raw!r}: expected 0 ({zero}) or a row bound in {lo}..{hi}")
     return rows
 
 
@@ -1578,6 +1590,16 @@ def padded_attention_heads(num_heads: int) -> int:
 #: all-to-all, the combine and the V projection kernels. One launch then holds at most two row tiles per owned head,
 #: which leaves the SMs for its push-only CTAs; above it the separate kernels serve the step.
 _K31_HELIX_VALUE_MAX_ROWS = 24
+#: Opt-in; unset or 0 keeps ``_K31_HELIX_VALUE_MAX_ROWS``: generation-only steps of up to this many rows (1 to
+#: ``_K31_HELIX_VALUE_ENV_MAX_ROWS``) take that kernel instead. A launch of more row tiles has fewer push-only CTAs
+#: for its rows. The kernel's outputs agree with the separate kernels' up to the rounding points, not bit for bit,
+#: at every row count. Every rank of the CP group must hold the same limit (``_helix_value_limit``).
+ENV_HELIX_VALUE_MAX_ROWS = "TRTLLM_K31_HELIX_VALUE_MAX_ROWS"
+#: The largest limit that variable takes: six row tiles, the most a launch of this target's group (12 heads a rank,
+#: the 152 SMs of its GPU) holds under a layer of push-only CTAs (``K31HelixValue.run``: while the SMs hold two CTAs
+#: per owned head and row tile), and the largest limit that was measured. The kernel's receive buffers hold more
+#: rows; a launch of those has no push-only CTAs and was not measured.
+_K31_HELIX_VALUE_ENV_MAX_ROWS = 96
 #: That kernel's push-only CTAs send all of a rank's rows while its merging CTAs load the V weight and form the gate's
 #: sigmoid, so the peers get the rows they wait for earlier. The roles change, no value does.
 _K31_HELIX_VALUE_DEDICATED_PUSHERS = True
@@ -1585,6 +1607,40 @@ _K31_HELIX_VALUE_DEDICATED_PUSHERS = True
 #: (``K31MLA._query_chain_beside_indexer``): the rows of this target's largest tuned decode graph, 64 requests of a
 #: 6-row verify window.
 _QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS = 384
+
+
+def _helix_value_max_rows() -> int:
+    """Generation rows up to which a step takes the Helix value exchange: the row bound ``ENV_HELIX_VALUE_MAX_ROWS``
+    asks for (``_env_rows``: 1 to ``_K31_HELIX_VALUE_ENV_MAX_ROWS``), else ``_K31_HELIX_VALUE_MAX_ROWS``."""
+    asked = _env_rows(
+        ENV_HELIX_VALUE_MAX_ROWS,
+        1,
+        _K31_HELIX_VALUE_ENV_MAX_ROWS,
+        zero=f"the target's {_K31_HELIX_VALUE_MAX_ROWS} rows",
+    )
+    return asked or _K31_HELIX_VALUE_MAX_ROWS
+
+
+def _helix_value_limit(mapping, heads: int, max_rows: int) -> int:
+    """Generation rows up to which the steps of a layer of ``mapping`` take the Helix value exchange: what the
+    deployment takes of the layer's row limit ``max_rows`` (``helix_value_rows``; 0 where it does not take the
+    exchange), once every rank of the CP group is known to hold the same (``helix_value_group_rows``: collective at
+    the model's first call, so not inside CUDA graph capture).
+
+    The row limit is each rank's own setting (ENV_HELIX_VALUE_MAX_ROWS). Ranks that hold different limits would
+    part at a step of the rows between them: some would launch the exchange, whose merges wait for every peer's
+    rows with no timeout, the others the separate kernels. A group whose ranks differ is therefore refused, on
+    every rank, whatever the rows of the step that asks."""
+    limit = helix_value_rows(mapping, heads, max_rows)
+    if limit:
+        held = helix_value_group_rows(mapping, heads, limit)
+        if any(rows != limit for rows in held):
+            raise ValueError(
+                f"{ENV_HELIX_VALUE_MAX_ROWS}: the ranks of the Helix CP group hold different row limits of the "
+                f"value exchange, {list(held)} in rank order (this rank: {limit}). Set the variable to the same "
+                f"value on every rank, or on none."
+            )
+    return limit
 
 
 class K31MLA(nn.Module):
@@ -1618,9 +1674,12 @@ class K31MLA(nn.Module):
     _k31_o_reduced = False
     #: ``data_ptr`` of the layer input whose output gate the fused V projection already applied, else None.
     _k31_output_gate_fused: Optional[int] = None
+    #: The row limit the layer asks ``helix_value_rows`` for: the target's, unless __init__ reads an override
+    #: (ENV_HELIX_VALUE_MAX_ROWS).
+    _k31_helix_value_max_rows: int = _K31_HELIX_VALUE_MAX_ROWS
     #: Generation rows up to which a step takes the Helix value exchange (``_helix_value_exchange``): None until the
-    #: layer's first generation step asks ``helix_value_rows``; 0 where the deployment does not take it or the CP
-    #: group's setup failed.
+    #: layer's first generation call outside CUDA graph capture asks the deployment and the CP group
+    #: (``_helix_value_limit``); 0 where the deployment does not take it or the CP group's setup failed.
     _k31_helix_value_rows: Optional[int] = None
     #: The CP group's workspace of that exchange, once the group's first served step set it up.
     _k31_helix_value = None
@@ -1842,6 +1901,9 @@ class K31MLA(nn.Module):
                 create_helix_attention,
             )
 
+            # The row limit of the Helix value exchange (_helix_value_exchange): the override is read once, here,
+            # and a value outside its range fails the build.
+            self._k31_helix_value_max_rows = _helix_value_max_rows()
             self.mqa = create_helix_attention(
                 config.attn_backend,
                 self.layer_idx,
@@ -2119,26 +2181,36 @@ class K31MLA(nn.Module):
         attn_metadata: AttentionMetadata,
         output: torch.Tensor,
     ) -> bool:
-        """A generation-only step of up to ``_K31_HELIX_VALUE_MAX_ROWS`` rows: the CP exchange of this rank's
-        ``partial`` and ``stats``, the combine, the V up-projection and, with the output gate's block of the packed
-        hidden-state projection at hand, the sigmoid gate as one kernel (``helix_value_exchange``) into ``output``.
-        False, with nothing launched, taken or recorded, for a step it does not serve: the generic combine and
-        ``_value_projection`` follow.
+        """A generation-only step of up to the layer's row limit (``_K31_HELIX_VALUE_MAX_ROWS``, or the override of
+        ``ENV_HELIX_VALUE_MAX_ROWS``): the CP exchange of this rank's ``partial`` and ``stats``, the combine, the V
+        up-projection and, with the output gate's block of the packed hidden-state projection at hand, the sigmoid
+        gate as one kernel (``helix_value_exchange``) into ``output``. False, with nothing launched, taken or
+        recorded, for a step it does not serve: the generic combine and ``_value_projection`` follow.
 
         A rank whose peers run the exchange must run it too (their kernels wait for its partials), so every rank of
-        the CP group decides alike: from the deployment, from the step's row count and the types and shapes of its
-        tensors, and from the group's workspace, which the ranks create together in their first such step outside
-        CUDA graph capture and which hands out the slots. What only this rank knows (where its tensors lie in
-        memory, its gate, its no-op rows) never changes the decision: a tensor the kernel cannot read where it lies
-        is copied, and a no-op mask that does not cover the step's rows is an error.
+        the CP group must decide alike. It decides from the deployment, from the step's row count and the types and
+        shapes of its tensors, from the group's workspace, which the ranks create together in their first such step
+        outside CUDA graph capture and which hands out the slots, and from the row limit. The limit is each rank's
+        own setting, so the group compares it first (``_helix_value_limit``): at the layer's first generation call
+        outside CUDA graph capture, whatever that step's rows, every rank learns what the others hold, and a group
+        that differs fails there on every rank. No step is served before that. What only this rank knows (where its
+        tensors lie in memory, its gate, its no-op rows) never changes the decision: a tensor the kernel cannot read
+        where it lies is copied, and a no-op mask that does not cover the step's rows is an error.
 
         Not inside a breakable CUDA graph: there the attention op runs eagerly between captured ops, and a replay
         would not hand it the packed gate of the captured projection."""
         rows = partial.shape[0]
         limit = self._k31_helix_value_rows
         if limit is None:
-            limit = self._k31_helix_value_rows = helix_value_rows(
-                self.mapping, self.num_heads_tp, _K31_HELIX_VALUE_MAX_ROWS
+            if (
+                torch.cuda.is_current_stream_capturing()
+                or is_in_breakable_cuda_graph()
+                or torch.compiler.is_compiling()
+            ):
+                # The group compares its limits in a collective, which cannot run here; no workspace exists yet.
+                return False
+            limit = self._k31_helix_value_rows = _helix_value_limit(
+                self.mapping, self.num_heads_tp, self._k31_helix_value_max_rows
             )
         heads, owned = self.num_heads_tp, self.num_heads_tp_cp
         v_weight = self.v_b_proj
