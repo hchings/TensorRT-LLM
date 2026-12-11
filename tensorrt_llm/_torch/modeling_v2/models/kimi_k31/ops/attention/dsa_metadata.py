@@ -1639,7 +1639,8 @@ class HelixDSAMetadataMixin:
       not bound the global Top-K.
     * attention call: inside ``token_sparse_call`` (or with ``token_sparse``), ``token_major_gen_view`` presents the
       sparse rows, each as long as its kept Top-K entries (``set_helix_sparse_row_lens`` or, for a merge that counts
-      them itself, ``helix_sparse_row_lens_dest``; ``helix_sparse_empty_rows``).
+      them itself, ``helix_sparse_row_lens_dest``; ``helix_sparse_empty_rows``). A merge that also writes the
+      combine's no-op rows hands them to the call's combine (``hand_helix_noop_rows``, ``take_helix_noop_rows``).
 
     The engine methods it overrides only adapt to those methods, and are the engine's without Helix:
     ``__post_init__`` and ``update_spec_dec_param`` (init), ``prepare_for_indexer_k_cache`` and
@@ -1651,6 +1652,9 @@ class HelixDSAMetadataMixin:
 
     #: Whether the attention call under way is a token-sparse MLA call (``token_sparse_call``).
     _token_sparse_call = False
+    #: The combine's no-op rows that the Top-K merge of the attention call under way wrote, until the call's combine
+    #: takes them (``hand_helix_noop_rows``, ``take_helix_noop_rows``).
+    _helix_noop_rows = None
 
     # --- init ---
 
@@ -1676,6 +1680,7 @@ class HelixDSAMetadataMixin:
             setattr(self, name, None)
         self._helix_num_rows = 0
         self._helix_rows_set = False
+        self._helix_noop_rows = None
         if not self.enable_helix or self.kv_cache_manager is None:
             return
         rows_cap = self.max_num_sequences * (2 + self._draft_sizing_cap)
@@ -1823,6 +1828,7 @@ class HelixDSAMetadataMixin:
         narrows each generation row to its kept count layer by layer.
         """
         self._helix_num_rows = 0
+        self._helix_noop_rows = None
         if self.helix_row_kv_lens_cuda is None or self.num_generations <= 0:
             return
         num_contexts = self.num_contexts
@@ -1909,6 +1915,7 @@ class HelixDSAMetadataMixin:
         Called by every indexer layer after its Helix merge; a layer that shares the previous layer's Top-K reads the
         same lengths.
         """
+        self._helix_noop_rows = None
         if self._helix_num_rows <= 0:
             return
         num_contexts = self.num_contexts
@@ -1924,11 +1931,33 @@ class HelixDSAMetadataMixin:
         """The lengths ``set_helix_sparse_row_lens`` writes, for a Helix merge that counts each generation row's kept
         entries itself: int32 ``[num_gen_rows]``, taken as set by the caller's merge. None without Helix sparse rows
         this step."""
+        self._helix_noop_rows = None
         if self._helix_num_rows <= 0:
             return None
         num_contexts = self.num_contexts
         self._helix_rows_set = True
         return self.helix_row_kv_lens_cuda[num_contexts : num_contexts + num_gen_rows]
+
+    def hand_helix_noop_rows(self, noop_rows: torch.Tensor) -> None:
+        """Hand the combine of the attention call under way its no-op rows, for a Helix merge that writes them beside
+        the kept counts of ``helix_sparse_row_lens_dest``: bool, one per generation row of the merge, True where the
+        row's rank-local KV bound or its kept count is 0. Those are the values the combine computes from the bounds
+        and the counts (``helix_combine_noop_rows``), so only the merge of those counts hands them, right after
+        taking ``helix_sparse_row_lens_dest``."""
+        self._helix_noop_rows = noop_rows
+
+    def take_helix_noop_rows(self, num_gen_tokens: int) -> Optional[torch.Tensor]:
+        """The no-op rows the Top-K merge of the attention call under way handed (``hand_helix_noop_rows``) where
+        they cover exactly ``num_gen_tokens`` rows, else None: the combine then computes them.
+
+        Taken once, by the call's own combine: nothing between a call's merge and its combine changes a KV length
+        or a kept count, and whatever writes the counts anew, lays out the step's rows or refreshes the metadata
+        for a draft forward drops them. A later combine (a layer that shares the Top-K, a call that keeps another
+        merge) computes its mask from the lengths as they then are."""
+        noop_rows, self._helix_noop_rows = self._helix_noop_rows, None
+        if noop_rows is None or noop_rows.shape[0] != num_gen_tokens:
+            return None
+        return noop_rows
 
     def helix_sparse_empty_rows(self, num_gen_tokens: int) -> Optional[torch.Tensor]:
         """Generation rows whose current Top-K kept nothing on this rank, or None.
@@ -1970,6 +1999,7 @@ class HelixDSAMetadataMixin:
         as ``K31DSAtrtllmAttentionMetadata.update_for_spec_dec``: the device-side indexer, sparse-MLA and Helix
         ownership metadata stay as the target forward used them (the cached-state invalidations still run), for a
         draft forward that reads none of it. The next step's ``on_update_kv_lens`` rebuilds all of it."""
+        self._helix_noop_rows = None
         if refresh_device_metadata:
             super().update_for_spec_dec()
             return

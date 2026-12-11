@@ -357,6 +357,8 @@ def test_key_shard_leaves_other_steps_to_the_all_gather_merge(change):
     assert helix._helix_key_shard_top_k(None, 8, md, None, None, None, 3, 30) is False
 
 
+
+
 @cpu_only
 def test_update_for_spec_dec_can_refresh_the_host_side_only(monkeypatch):
     """``refresh_device_metadata=False`` runs the base's invalidations and sets the host fields, without the engine's
@@ -386,18 +388,219 @@ def test_update_for_spec_dec_can_refresh_the_host_side_only(monkeypatch):
     metadata = _Metadata.__new__(_Metadata)
     metadata.max_ctx_kv_len, metadata.num_ctx_cached_tokens, metadata.max_gen_seq_len = 9, 4, 3
 
+    # Either refresh is for a draft forward, whose KV lengths differ: the no-op rows a merge of the target
+    # forward handed its combine do not reach it.
+    metadata.hand_helix_noop_rows(torch.zeros(2, dtype=torch.bool))
     metadata.update_for_spec_dec()
     assert calls == ["engine refresh"]
     assert metadata.max_gen_seq_len == 3
+    assert metadata.take_helix_noop_rows(2) is None
 
     calls.clear()
+    metadata.hand_helix_noop_rows(torch.zeros(2, dtype=torch.bool))
     metadata.update_for_spec_dec(refresh_device_metadata=False)
+    assert metadata.take_helix_noop_rows(2) is None
     assert calls == ["base state", "base kv lens", "pool view"]
     assert (metadata.max_ctx_kv_len, metadata.num_ctx_cached_tokens, metadata.max_gen_seq_len) == (
         0,
         0,
         1,
     )
+
+
+# --- the combine's no-op rows ---
+
+#: A context request ahead of three generation requests. Verify windows of two rows with per-token bounds: a row
+#: that keeps keys, rows without local KV, a row with local KV whose Top-K kept nothing. Or one row per request.
+_NOOP_BOUNDS = {True: [3, 0, 0, 5, 7, 2], False: [5, 0, 8]}
+_NOOP_COUNTS = {True: [2, 0, 0, 0, 4, 1], False: [0, 0, 3]}
+_NOOP_ROWS = {True: [False, True, True, True, False, False], False: [True, True, False]}
+
+
+def _noop_step(spec: bool, **attrs):
+    """The step's metadata after a merge wrote the kept counts behind the context row, with what the key-sharded
+    decode Top-K reads of a step."""
+    rows = len(_NOOP_BOUNDS[spec])
+    step = dict(
+        num_contexts=1,
+        num_generations=3,
+        num_seqs=4,
+        enable_helix=True,
+        _helix_spec_tokens_valid=spec,
+        # Longer than the step, as the engine's buffers are.
+        helix_kv_bounds=torch.tensor(_NOOP_BOUNDS[True] + [9, 9], dtype=torch.int32),
+        kv_lens_cuda=torch.tensor([6] + _NOOP_BOUNDS[False] + [9], dtype=torch.int32),
+        seq_lens_cuda=torch.tensor([4] + [rows // 3] * 3, dtype=torch.int32),
+        _helix_num_rows=1 + rows,
+        _helix_rows_set=True,
+        helix_row_kv_lens_cuda=torch.tensor([9] + _NOOP_COUNTS[spec] + [9, 9], dtype=torch.int32),
+        helix_key_shard_next_n=rows // 3,
+        gen_indexer_kv_lens_cuda_runtime=torch.tensor(_NOOP_BOUNDS[False], dtype=torch.int32),
+        kv_cache_manager=SimpleNamespace(get_indexer_k_cache_buffers=lambda layer: None),
+        indexer_k_cache_block_offsets=torch.zeros(4, 1, dtype=torch.int32),
+        scheduler_metadata_buffer=None,
+    )
+    return bare(K31HelixDSAMetadata, **{**step, **attrs}), rows
+
+
+@cpu_only
+@pytest.mark.parametrize("spec", [True, False], ids=["verify windows", "one row per request"])
+def test_zero_kv_bounds_are_what_the_zero_kv_mask_compares(spec):
+    md, rows = _noop_step(spec)
+    bounds = helix.helix_gen_zero_kv_bounds(md, rows)
+    assert bounds.dtype == torch.int32 and bounds.tolist() == _NOOP_BOUNDS[spec]
+    assert torch.equal(bounds == 0, helix.helix_gen_zero_kv_mask(md, rows))
+    # The step's own buffer, not a copy: a merge reads it where it lies.
+    source, first = (md.helix_kv_bounds, 0) if spec else (md.kv_lens_cuda, 1)
+    assert bounds.data_ptr() == source[first:].data_ptr()
+
+
+@cpu_only
+def test_zero_kv_bounds_are_none_where_the_mask_is_not_one_tensors_compare():
+    # Verify windows without per-token bounds: the mask repeats each request's flag over its rows.
+    md, _ = _noop_step(False, seq_lens_cuda=torch.tensor([4, 2, 2, 2], dtype=torch.int32))
+    assert helix.helix_gen_zero_kv_bounds(md, 6) is None
+    assert helix.helix_gen_zero_kv_mask(md, 6).tolist() == [False, False, True, True, False, False]
+    # No length buffers: no mask at all.
+    for missing in ("kv_lens_cuda", "seq_lens_cuda"):
+        md, rows = _noop_step(False, **{missing: None})
+        assert helix.helix_gen_zero_kv_bounds(md, rows) is None
+        assert helix.helix_gen_zero_kv_mask(md, rows) is None
+
+
+@cpu_only
+@pytest.mark.parametrize("spec", [True, False], ids=["verify windows", "one row per request"])
+def test_the_combine_takes_the_no_op_rows_its_merge_handed_once(spec):
+    md, rows = _noop_step(spec)
+    want = torch.tensor(_NOOP_ROWS[spec])
+    # No merge handed any: computed from the bounds and the kept counts.
+    assert torch.equal(helix.helix_combine_noop_rows(md, rows), want)
+    handed = want.clone()
+    md.hand_helix_noop_rows(handed)
+    assert helix.helix_combine_noop_rows(md, rows) is handed
+    # Taken: a later combine computes its own, the same values while nothing changed.
+    again = helix.helix_combine_noop_rows(md, rows)
+    assert again is not handed and torch.equal(again, want)
+
+
+def _other_row_count(md, rows):
+    assert helix.helix_combine_noop_rows(md, rows - 1).tolist() == _NOOP_ROWS[True][: rows - 1]
+
+
+def _all_gather_merge(md, rows):
+    md.set_helix_sparse_row_lens(torch.full((rows, 4), -1, dtype=torch.int32))
+
+
+_DROPS = {
+    "a combine of another row count": _other_row_count,
+    "the all-gather merge's counts": _all_gather_merge,
+    "another merge's counts": lambda md, rows: md.helix_sparse_row_lens_dest(rows),
+    "the next step's rows": lambda md, rows: md._prepare_helix_sparse_rows(None),
+    "new row buffers": lambda md, rows: md._create_helix_sparse_row_buffers(),
+}
+
+
+@cpu_only
+@pytest.mark.parametrize("drop", list(_DROPS), ids=list(_DROPS))
+def test_handed_no_op_rows_do_not_outlive_their_counts(drop):
+    """Whatever writes the kept counts anew or lays the rows out again drops the rows a merge handed: the next
+    combine computes its mask from the lengths as they then are."""
+    # A step without generation rows lays none out; without Helix there are no row buffers to allocate.
+    changes = {
+        "the next step's rows": dict(num_generations=0),
+        "new row buffers": dict(enable_helix=False),
+    }
+    md, rows = _noop_step(True, **changes.get(drop, {}))
+    md.hand_helix_noop_rows(torch.zeros(rows, dtype=torch.bool))
+    _DROPS[drop](md, rows)
+    assert md.take_helix_noop_rows(rows) is None
+    if drop == "the all-gather merge's counts":
+        # Every row now kept nothing.
+        assert helix.helix_combine_noop_rows(md, rows).tolist() == [True] * rows
+
+
+class _KeyShardStep:
+    """Stand-ins for the launches of one key-sharded decode Top-K call, and the merge's arguments."""
+
+    def __init__(self, monkeypatch, rows: int):
+        self.ws = SimpleNamespace(
+            local_logits=torch.zeros(16, 8),
+            local_topk=torch.zeros(16, 4, dtype=torch.int32),
+            local_k=512,
+            local_width=131_328,
+        )
+        self.shard = SimpleNamespace(
+            ws=self.ws,
+            synced={(3, rows // 3, 1)},
+            gvr_rows=frozenset(),
+            noop_rows=torch.zeros(16, dtype=torch.bool),
+        )
+        self.merges = []
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(helix, "_helix_key_shard", lambda metadata, top_k: self.shard)
+        monkeypatch.setattr(helix, "cute_dsl_fp8_paged_mqa_logits", lambda *args: args[-1])
+        monkeypatch.setattr(helix, "rubin_topk_decode_cute", lambda *args: None)
+        monkeypatch.setattr(helix, "rubin_dsa_key_shard_pack", lambda *args: None)
+        monkeypatch.setattr(
+            helix,
+            "rubin_dsa_key_shard_merge",
+            lambda *args, **kwargs: self.merges.append((args, kwargs)),
+        )
+
+    def run(self, md, rows: int) -> tuple:
+        """The call's merge arguments: (counts, bounds, no-op rows)."""
+        taken = helix._helix_key_shard_top_k(
+            SimpleNamespace(layer_idx=0),
+            8,
+            md,
+            torch.zeros(4 + rows, 2, 4),
+            torch.zeros(4 + rows, 2),
+            torch.zeros(4 + rows, 2048, dtype=torch.int32),
+            4,
+            rows,
+        )
+        assert taken and len(self.merges) == 1
+        (out, counts, bounds, noop_rows, ws), kwargs = self.merges.pop()
+        assert ws is self.ws and kwargs == dict(failing_only=True) and out.shape[0] == rows
+        return counts, bounds, noop_rows
+
+
+@cpu_only
+@pytest.mark.parametrize("spec", [True, False], ids=["verify windows", "one row per request"])
+def test_the_key_shard_merge_writes_the_no_op_rows_and_hands_them_to_the_combine(monkeypatch, spec):
+    md, rows = _noop_step(spec, _helix_rows_set=False)
+    step = _KeyShardStep(monkeypatch, rows)
+    counts, bounds, noop_rows = step.run(md, rows)
+    # The merge counts into the step's row lengths, compares the tensor the zero-KV mask compares and writes
+    # the workspace's rows.
+    assert counts.data_ptr() == md.helix_row_kv_lens_cuda[1:].data_ptr() and counts.shape == (rows,)
+    assert bounds.data_ptr() == helix.helix_gen_zero_kv_bounds(md, rows).data_ptr()
+    assert bounds.tolist() == _NOOP_BOUNDS[spec]
+    assert noop_rows.data_ptr() == step.shard.noop_rows.data_ptr() and noop_rows.shape == (rows,)
+    # What the merge kernel stores there, from those bounds and the counts it wrote.
+    noop_rows.copy_((bounds == 0) | (counts == 0))
+    taken = helix.helix_combine_noop_rows(md, rows)
+    assert taken.data_ptr() == step.shard.noop_rows.data_ptr()
+    # The mask the combine computes from the same step, as before: the same values.
+    computed = helix.helix_combine_noop_rows(md, rows)
+    assert computed.data_ptr() != step.shard.noop_rows.data_ptr()
+    assert torch.equal(taken, computed) and taken.tolist() == _NOOP_ROWS[spec]
+
+
+@cpu_only
+@pytest.mark.parametrize(
+    "change",
+    [dict(_helix_num_rows=0), dict(kv_lens_cuda=None)],
+    ids=["no Helix sparse rows this step", "no tensor of the rows' bounds"],
+)
+def test_the_key_shard_merge_writes_no_no_op_rows_it_cannot_prove(monkeypatch, change):
+    """The merge then runs as before, and the combine computes its mask as before."""
+    md, rows = _noop_step(False, _helix_rows_set=False, **change)
+    step = _KeyShardStep(monkeypatch, rows)
+    counts, bounds, noop_rows = step.run(md, rows)
+    assert (counts is None) == ("_helix_num_rows" in change)
+    assert bounds is None and noop_rows is None
+    assert md.take_helix_noop_rows(rows) is None
 
 
 # --- the engine indexer's family calls and decode Top-K hook, by index-key type ---

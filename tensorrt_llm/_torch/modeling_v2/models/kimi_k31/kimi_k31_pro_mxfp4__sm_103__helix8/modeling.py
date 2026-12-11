@@ -2185,7 +2185,8 @@ class K31MLA(nn.Module):
         ``ENV_HELIX_VALUE_MAX_ROWS``): the CP exchange of this rank's ``partial`` and ``stats``, the combine, the V
         up-projection and, with the output gate's block of the packed hidden-state projection at hand, the sigmoid
         gate as one kernel (``helix_value_exchange``) into ``output``. False, with nothing launched, taken or
-        recorded, for a step it does not serve: the generic combine and ``_value_projection`` follow.
+        recorded, for a step it does not serve: the generic combine and ``_value_projection`` follow, and the
+        combine finds the no-op rows the step's Top-K merge handed it (``helix_combine_noop_rows``).
 
         A rank whose peers run the exchange must run it too (their kernels wait for its partials), so every rank of
         the CP group must decide alike. It decides from the deployment, from the step's row count and the types and
@@ -2229,13 +2230,6 @@ class K31MLA(nn.Module):
             or tuple(v_weight.shape) != (owned, self.v_head_dim, self.kv_lora_rank)
         ):
             return False
-        noop_rows = helix_combine_noop_rows(attn_metadata, rows)
-        if noop_rows is not None and noop_rows.numel() < rows:
-            # Only this rank sees its mask: turning the step down here would leave its peers' kernels waiting for
-            # this rank's partials.
-            raise ValueError(
-                f"Helix generation step of {rows} rows with a no-op mask of {noop_rows.numel()} rows"
-            )
         workspace = self._k31_helix_value
         if workspace is None:
             if torch.cuda.is_current_stream_capturing():
@@ -2253,6 +2247,15 @@ class K31MLA(nn.Module):
         slot = workspace.next_slot(self.layer_idx) if rows <= workspace.rows_served else None
         if slot is None:
             return False
+        # The step is the exchange's from here on, so only now does it take the combine's no-op rows: a Top-K merge
+        # hands them for one use, and a step turned down above leaves them to the generic combine.
+        noop_rows = helix_combine_noop_rows(attn_metadata, rows)
+        if noop_rows is not None and noop_rows.numel() < rows:
+            # Only this rank sees its mask: turning the step down here would leave its peers' kernels waiting for
+            # this rank's partials.
+            raise ValueError(
+                f"Helix generation step of {rows} rows with a no-op mask of {noop_rows.numel()} rows"
+            )
         # This rank's own layouts, as the kernel reads them: the real heads of the padded rows, in place.
         partial = partial.reshape(rows, -1)[:, : heads * self.kv_lora_rank]
         if partial.stride(1) != 1 or partial.stride(0) % 8 or partial.data_ptr() % 16:
@@ -2522,10 +2525,11 @@ class K31MLA(nn.Module):
         merge) while the auxiliary stream runs the deferred ``q_b``, the padding heads, the W_UK absorption and
         mla_rope_generation; the attention call then takes that prediction instead of predicting, and the step ends
         as on the one-stream path (``_attn_forward_gen``: the CP combine and the V projection, or the Helix value
-        exchange). The two chains share no buffer (the indexer reads the index keys and writes the Top-K and its row
-        lengths; the query chain reads the latent query and appends the new latents), so these are the same kernels
-        on the same inputs as the one-stream path: the same bits. With ``ENV_MLA_Q_MXFP8_MAX_ROWS`` set, the chain's
-        ``q_b`` of up to that many rows reads the MXFP8 copy of its weight instead (``_k31_gen_q_b``)."""
+        exchange). The two chains share no buffer (the indexer reads the index keys and writes the Top-K, its row
+        lengths and the combine's no-op rows, all read on this stream after the join; the query chain reads the
+        latent query and appends the new latents), so these are the same kernels on the same inputs as the
+        one-stream path: the same bits. With ``ENV_MLA_Q_MXFP8_MAX_ROWS`` set, the chain's ``q_b`` of up to that
+        many rows reads the MXFP8 copy of its weight instead (``_k31_gen_q_b``)."""
         num_tokens = q.shape[0]
         md = attn_metadata
         rope = self._rope_generation_buffers(md, num_tokens, q.device)
