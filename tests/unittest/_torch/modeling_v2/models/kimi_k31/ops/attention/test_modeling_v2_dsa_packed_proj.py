@@ -136,6 +136,44 @@ def test_packed_matches_unpacked(rows, grouped) -> None:
     assert packed_output_gate(attn, x) is None  # consumed
 
 
+def test_a_targets_own_packed_gemm_replaces_the_planned_one() -> None:
+    """A layer with ``dsa_packed_hidden_gemm`` set (``PackedHiddenGemm``): the packed path hands it the layer input
+    and the step's metadata, takes the columns it returns, and runs the planned GEMM for a call it declines."""
+    gen = torch.Generator(device="cuda").manual_seed(977)
+    attn = _FakeMLA(96, gen)
+    x = _exact(5, HIDDEN, gen, 0.05)
+    step = SimpleNamespace(num_contexts=0)
+    plan = K31_LOW_M_PLANS["dep16"]
+    calls = []
+
+    def declines(hidden_states, attn_metadata):
+        calls.append((hidden_states, attn_metadata))
+        return None
+
+    with torch.no_grad():
+        assert pack_dsa_hidden_projection(attn)
+        packed = getattr(attn, PACKED_HIDDEN_WEIGHT)
+        ref = forward_dsa_proj_packed(attn, None, x, step, plan, True)
+        ref_gate = packed_output_gate(attn, x)
+        attn.dsa_packed_hidden_gemm = declines
+        out = forward_dsa_proj_packed(attn, None, x, step, plan, True)
+        gate = packed_output_gate(attn, x)
+        assert len(calls) == 1 and calls[0][0] is x and calls[0][1] is step
+        for i, (o, r) in enumerate(zip(out, ref)):
+            assert torch.equal(_bits(o), _bits(r)), f"output {i} differs"
+        assert torch.equal(gate, ref_gate)
+        # Its own columns, here twice the packed GEMM's (exact in BF16): the k_pe block and the stashed gate
+        # are those columns.
+        attn.dsa_packed_hidden_gemm = lambda hidden_states, attn_metadata: (
+            F.linear(hidden_states, packed) * 2
+        )
+        out = forward_dsa_proj_packed(attn, None, x, step, plan, True)
+        gate = packed_output_gate(attn, x)
+    assert ref[2].any() and ref_gate.any()
+    assert torch.equal(out[2], ref[2] * 2)
+    assert torch.equal(gate, ref_gate * 2)
+
+
 # ---------------------------------------------------------------------------------------------
 # The perf targets' deferred index quantization: BF16 index projections in Op 1, the fused FP8
 # prologue in Op 2 (dsa_graph_ops._fused_index_prologue).
