@@ -20,12 +20,13 @@ the q_a norm, which runs FlashInfer's RMSNorm code with its launch trigger moved
 
 Numerics: the packed GEMM's columns are the separate GEMMs' columns, computed by another kernel (another
 summation order); a low-M plan row changes the kernel again. Neither is bitwise the general target's cuBLAS
-calls; the rest of the chain is unchanged.
+calls; the rest of the chain is unchanged. A target may run some calls of the packed GEMM itself
+(``PackedHiddenGemm``), for example on another copy of the packed weight; the columns are then that GEMM's.
 """
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import torch
 
@@ -48,6 +49,19 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.rmsnorm_release im
 PACKED_HIDDEN_WEIGHT = "_k31_packed_hidden_weight"
 PACKED_GATE_ROWS = "_k31_packed_gate_rows"
 PACKED_GATE_OUT = "_k31_packed_gate_out"
+
+#: A target MLA's own GEMM for some calls of the packed hidden-state projection. A target sets
+#: ``dsa_packed_hidden_gemm`` on its MLA module to one of these (unset or None: every call is ``k31_low_m_linear``
+#: with the plan). ``forward_dsa_proj_packed`` hands it the layer input and the step's attention metadata; it
+#: returns the packed weight's ``[T, N]`` BF16 output columns in the packed order from its own kernel, or None for a
+#: call it leaves to the planned GEMM. The call is captured in CUDA graphs, and every replay of a graph repeats the
+#: capture's choice. So it may decide by the row count, which a graph fixes, and by a property of the step only on a
+#: target where every step that replays a graph has the capture's value of it. Whether the step has a context
+#: request (``num_contexts``) is such a property without attention DP: a rank then replays a prefill graph only for
+#: a step with its own context request and a generation graph only for a step without one. It is not one under
+#: attention DP, where a rank without a context request replays the prefill graph that its peers' context requests
+#: select (``get_padding_params`` in ``pyexecutor/engine/runners/common.py``).
+PackedHiddenGemm = Callable[[torch.Tensor, object], Optional[torch.Tensor]]
 
 
 def _plain_bf16(linear) -> bool:
@@ -150,9 +164,11 @@ def forward_dsa_proj_packed(
     """``forward_dsa_proj`` on the packed hidden weight (``pack_dsa_hidden_projection`` ran on ``self``).
 
     Same outputs: ``[q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8, k_scale, weights]``.
-    Uniform k5 verify batches from 120 to 144 rows use a grouped hidden projection. Other hidden
-    projections use ``k31_low_m_linear`` with ``plan``. The gate block, when packed, is retained for
-    ``packed_output_gate``. The projection consumes the full input and uses host batch metadata.
+    Where the layer has its own packed GEMM (``dsa_packed_hidden_gemm``, which may read from ``attn_metadata`` what
+    ``PackedHiddenGemm`` allows) it takes the hidden projection. Otherwise uniform k5 verify batches from 120 to 144
+    rows use a grouped hidden projection, and other hidden projections use ``k31_low_m_linear`` with ``plan``
+    (``None``: cuBLAS). The gate block, when packed, is retained for ``packed_output_gate``. The projection consumes
+    the full input and uses host batch metadata.
 
     With ``defer_index_quant`` the indexer's FP8 quantization, weight scaling and the latent concat are
     left to the fused prologue in Op 2 (``dsa_fp8_decode_prologue``, which also writes the index keys into
@@ -167,13 +183,17 @@ def forward_dsa_proj_packed(
     projection: the module runs that GEMM in Op 2 (``DeferredQB.project``, the same call), where it can overlap
     the indexer.
     """
-    del position_ids
+    del position_ids  # the K3.1 MLA and indexer are position-free here
     assert isinstance(hidden_states, torch.Tensor), "the packed path takes the BF16 layer input"
     indexer = self.mqa.indexer
     gate_rows = getattr(self, PACKED_GATE_ROWS)
     if projected_prefix is None:
         weight = getattr(self, PACKED_HIDDEN_WEIGHT)
-        if (
+        own_gemm: Optional[PackedHiddenGemm] = getattr(self, "dsa_packed_hidden_gemm", None)
+        projected = own_gemm(hidden_states, attn_metadata) if own_gemm is not None else None
+        if projected is not None:
+            pass
+        elif (
             getattr(self, "_dep24_fp8_query", False)
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16

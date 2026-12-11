@@ -356,6 +356,10 @@ def forward_dsa_proj(
     access batch-specific metadata, so that all operations are
     unconditionally straight-line for CUDA graph capture.  Slicing
     to num_tokens happens in _forward_dsa_attn (Op 2, outside graph).
+    The one reader of ``attn_metadata`` is a packed layer's own packed
+    GEMM (``PackedHiddenGemm`` in ``dsa_packed_proj``), which may pick
+    its kernel by a property of the step that every replay of a
+    captured graph shares; its contract says which.
 
     Returns [q, compressed_kv, k_pe, latent_cache] for a shared-indexer
     layer, else [q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8,
