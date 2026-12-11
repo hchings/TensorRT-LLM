@@ -3,13 +3,15 @@
 """CPU check of the family's ``mxfp8_quantize_weight``: a BF16 weight as the MXFP8 operands of ``mxfp8_project``.
 
 No GPU and no kernel: the helper is the reference quantizer run a bounded number of rows at a time, with the scales
-relaid to R128c4. ``mxfp8_prewarm_project`` compiles nothing for a weight off the GPU.
+relaid to R128c4. ``mxfp8_prewarm_project`` compiles nothing for a weight off the GPU, and
+``mxfp8_deep_ring_tactics`` names no tactic for it.
 """
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
+    mxfp8_deep_ring_tactics,
     mxfp8_prewarm_project,
     mxfp8_quantize_weight,
 )
@@ -74,3 +76,8 @@ def test_leaves_the_weight_untouched_and_rejects_other_shapes() -> None:
 def test_prewarm_compiles_nothing_off_the_gpu() -> None:
     values, scales = mxfp8_quantize_weight(_weight(128, 256, 7))
     assert mxfp8_prewarm_project(values, scales, 64) == 0
+
+
+def test_no_deep_ring_tactics_off_the_gpu() -> None:
+    values, scales = mxfp8_quantize_weight(_weight(128, 256, 7))
+    assert mxfp8_deep_ring_tactics(values, scales, 64) == {}

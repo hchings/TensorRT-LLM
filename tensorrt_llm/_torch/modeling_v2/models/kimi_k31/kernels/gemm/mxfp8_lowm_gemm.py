@@ -3701,10 +3701,18 @@ def run_mxfp8_lowm_gemm(
     return out
 
 
-def compile_mxfp8_lowm_gemm(m: int, n: int, k: int, *, use_pdl: Optional[bool] = None) -> None:
+def compile_mxfp8_lowm_gemm(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    tactic: Optional[Union[Mxfp8LowMTactic, Mxfp8MidMTactic]] = None,
+    use_pdl: Optional[bool] = None,
+) -> None:
     """Compile, without launching them, the kernels :func:`run_mxfp8_lowm_gemm` launches for ``m`` rows of an
-    ``[n, k]`` weight, so that the call itself compiles nothing."""
-    tactic = select_lowm_tactic(m, n, k)
+    ``[n, k]`` weight (with the call's ``tactic``, where it passes one), so that the call itself compiles nothing."""
+    if tactic is None:
+        tactic = select_lowm_tactic(m, n, k)
     pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
     if isinstance(tactic, Mxfp8MidMTactic):
         _compiled_mid_quant(k, _sf_blocks(tactic.mma_n) * tactic.m_tiles, pdl)
