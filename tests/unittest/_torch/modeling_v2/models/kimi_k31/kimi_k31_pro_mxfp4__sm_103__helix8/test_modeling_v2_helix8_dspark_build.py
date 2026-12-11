@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The helix8 target's DSpark build (``K31ForCausalLM._build_dspark``), on a model built without its constructor:
-the family's GQA drafter over this target's Helix mappings, with each of its kernels behind its switch, and the
-Helix DSpark worker.
+the family's GQA drafter over this target's Helix mappings, with each of its kernels behind its switch and each of
+its MXFP8 copies behind its row switch, and the Helix DSpark worker.
 
 The drafter and the worker are stand-ins that keep what they were built with: the test is of the arguments the
 target builds them with.
@@ -29,6 +29,15 @@ _SWITCHES = {
     "helix_fused_norm_rope": ("TRTLLM_K31_DSPARK_HELIX_NORM_ROPE_KERNEL", True),
     "helix_plan_kernel": ("TRTLLM_K31_DSPARK_HELIX_PLAN_KERNEL", True),
     "tp_fusions": ("TRTLLM_K31_DSPARK_TP_FUSIONS", False),
+    "fused_gate_up_silu": ("TRTLLM_K31_DSPARK_GATE_UP_SILU_KERNEL", False),
+}
+#: The projection of the drafter's ``mxfp8_max_rows`` whose row bound each switch sets.
+_ROW_SWITCHES = {
+    "fc": modeling.ENV_DSPARK_FC_MXFP8_MAX_ROWS,
+    "context_kv": modeling.ENV_DSPARK_CTX_KV_MXFP8_MAX_ROWS,
+    "qkv": modeling.ENV_DSPARK_QKV_MXFP8_MAX_ROWS,
+    "down": modeling.ENV_DSPARK_DOWN_MXFP8_MAX_ROWS,
+    "head": modeling.ENV_DSPARK_HEAD_MXFP8_MAX_ROWS,
 }
 
 
@@ -49,14 +58,19 @@ class _Built:
         self.target_model = target_model
 
 
-def _build(monkeypatch, switches: dict):
-    """``_build_dspark`` with the environment of ``switches`` (a value of None: unset). Returns the model, the
-    speculative config and the drafter config the build was given."""
+def _build(monkeypatch, switches: dict, row_switches: dict | None = None):
+    """``_build_dspark`` with the environment of ``switches`` (a value of None: unset) and of ``row_switches``
+    (a projection of ``mxfp8_max_rows`` to the value of its switch). Returns the model, the speculative config and
+    the drafter config the build was given."""
     for name, _ in _SWITCHES.values():
+        monkeypatch.delenv(name, raising=False)
+    for name in _ROW_SWITCHES.values():
         monkeypatch.delenv(name, raising=False)
     for option, value in switches.items():
         if value is not None:
             monkeypatch.setenv(_SWITCHES[option][0], value)
+    for projection, value in (row_switches or {}).items():
+        monkeypatch.setenv(_ROW_SWITCHES[projection], value)
     for name in ("K31DSparkDraftModel", "K31HelixDSparkWorker"):
         monkeypatch.setattr(modeling, name, type(name, (_Built,), {}))
     draft_config = SimpleNamespace()
@@ -103,8 +117,11 @@ def test_build_gives_the_family_drafter_the_helix_mappings_and_the_switches_defa
         context_kv_only=False,
         helix_mapping=("helix mapping", draft_config),
         helix_exchange_mapping="the target's CP mapping",
+        # No row switch set: no projection has a bound, and the drafter builds no MXFP8 copy.
+        mxfp8_max_rows=modeling.DSparkMxfp8Rows(),
         **{option: default for option, (_, default) in _SWITCHES.items()},
     )
+    assert drafter.kwargs["mxfp8_max_rows"] == (0, 0, 0, 0, 0)
     # The drafter's context lives in the unified draft cache: no separate draft KV cache.
     assert spec_config._allow_separate_draft_kv_cache is False
     assert worker.args == (spec_config, "full rows", False)
@@ -121,3 +138,35 @@ def test_build_passes_each_switch_to_its_own_option(monkeypatch, option, value):
     expected[option] = value == "1"
     kwargs = model.draft_model.kwargs
     assert {name: kwargs[name] for name in _SWITCHES} == expected
+    assert kwargs["mxfp8_max_rows"] == modeling.DSparkMxfp8Rows()
+
+
+@pytest.mark.parametrize("projection", sorted(_ROW_SWITCHES))
+def test_build_passes_each_row_switch_to_its_own_projection(monkeypatch, projection):
+    """Each of the drafter's large projections has its own switch: one can be on alone."""
+    model, _, _ = _build(monkeypatch, {}, {projection: "24"})
+    kwargs = model.draft_model.kwargs
+    assert kwargs["mxfp8_max_rows"] == modeling.DSparkMxfp8Rows(**{projection: 24})
+    assert {name: kwargs[name] for name in _SWITCHES} == {
+        name: default for name, (_, default) in _SWITCHES.items()
+    }
+
+
+def test_build_passes_every_row_switch_and_refuses_a_bound_past_its_largest(monkeypatch):
+    rows = dict(fc="6", context_kv="12", qkv="80", down="40", head="96")
+    model, _, _ = _build(monkeypatch, {}, rows)
+    assert model.draft_model.kwargs["mxfp8_max_rows"] == modeling.DSparkMxfp8Rows(
+        fc=6, context_kv=12, qkv=80, down=40, head=96
+    )
+    # The MLP down projection's copy is read at 40 rows at most.
+    assert modeling.DSPARK_DOWN_MXFP8_MAX_ROWS == 40
+    with pytest.raises(ValueError, match=_ROW_SWITCHES["down"]):
+        _build(monkeypatch, {}, {**rows, "down": "41"})
+    # The other copies are read at the rows of the MXFP8 projection's few-row kernels at most, which is also the
+    # most the drafter takes: a larger bound is refused where the switch is read.
+    most = modeling.MXFP8_LOWM_MAX_M
+    for projection in ("fc", "context_kv", "qkv", "head"):
+        model, _, _ = _build(monkeypatch, {}, {projection: str(most)})
+        assert getattr(model.draft_model.kwargs["mxfp8_max_rows"], projection) == most
+        with pytest.raises(ValueError, match=_ROW_SWITCHES[projection]):
+            _build(monkeypatch, {}, {projection: str(most + 1)})

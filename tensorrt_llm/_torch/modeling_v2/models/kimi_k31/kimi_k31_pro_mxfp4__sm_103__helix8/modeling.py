@@ -150,6 +150,33 @@ is fused by its row count alone, the same on every rank, and any other call runs
 kernels a step runs follow its row count, so with the switch on a request's draft depends on how many rows share
 its step.
 
+**Opt-in: MXFP8 drafter projections.** Five switches, one per large projection of the DSpark drafter so that each can
+be set alone, each `<rows>` and off when unset or 0: `TRTLLM_K31_DSPARK_FC_MXFP8_MAX_ROWS` (`fc` over the captured
+target features), `TRTLLM_K31_DSPARK_CTX_KV_MXFP8_MAX_ROWS` (the context rows' [K | V] stack),
+`TRTLLM_K31_DSPARK_QKV_MXFP8_MAX_ROWS` (each layer's stacked [q | k | v] projection of the block decode, the one the
+one-launch norm and RoPE reads), `TRTLLM_K31_DSPARK_DOWN_MXFP8_MAX_ROWS` (each layer's MLP down projection, 40 rows
+at most; its all-reduce is unchanged) and `TRTLLM_K31_DSPARK_HEAD_MXFP8_MAX_ROWS` (the draft head: this rank's shard
+of the target's LM head, for the drafted block's logits of greedy drafts only; a step that samples its drafts keeps
+the BF16 head, and the copy is then not read). A call of up to that many rows runs on an MXFP8 copy of
+the weight, quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection
+(`K31DSparkDraftModel`'s `mxfp8_max_rows`). The outputs differ from the BF16 projections', so the drafts do; the
+target's logits and its verification read no copy. Larger calls keep the BF16 weights, which stay resident: the copies
+add 265 MB (`fc`), 76 MB (the context stack), 303 MB ([q | k | v], 5 layers), 66 MB (MLP down, 5 layers) and 151 MB
+(the head) per rank, 0.86 GB with all five. The projection's kernels for those rows compile at load; where they do not
+serve a weight (`TRTLLM_K31_MXFP8_LOWM=0`) the drafter keeps no copy of it and its BF16 call. `fc` and the MLP down
+projection get no copy where `TRTLLM_K31_DSPARK_TP_FUSIONS=1` fuses them: the two forms are of the one weight, and a
+call takes one of them.
+
+**Opt-in: one-launch drafter MLP gate / up.** `TRTLLM_K31_DSPARK_GATE_UP_SILU_KERNEL=1` (off unless set to 1) runs
+each drafter layer's MLP gate / up projection and its SiLU-and-multiply in one kernel launch
+(`kernels/gemm/splitk_chunked`) at block decodes of up to 64 rows, instead of the projection and the activation. The
+weights stay BF16; the kernel applies the activation to the FP32 sums, which the projection rounds to BF16 first, so
+its outputs differ from theirs. It reads the [gate | up] rows in the order of its tiles: a reordered copy of each
+layer's weight is kept beside it (51 MB per layer, 257 MB per rank). The kernel compiles at load, and any other call
+runs the projection and the activation. The switch is this drafter's own: `TRTLLM_K31_DSPARK_FUSED_GATE_UP_SILU`,
+which is on unless set to 0, belongs to the tuned TEP and DEP targets' drafters and does nothing here, so that this
+target launches what it did, and keeps no reordered weights, until the switch above is set.
+
 **Opt-in: MXFP8 KDA projections.** `TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs the KDA
 [q | k | v | g] GEMM of decode and verify steps of up to that many projection rows on an MXFP8 copy of the weight,
 quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection (`ops/gemm/mxfp8_linear`).
@@ -459,7 +486,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config impo
     is_standalone_dspark,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
+    DSparkMxfp8Rows,
     K31DSparkDraftModel,
+    dspark_gate_up_silu_kernel_enabled,
     dspark_norm_rope_kernel_enabled,
     dspark_tp_fusions_enabled,
 )
@@ -682,11 +711,37 @@ ENV_OPROJ_MXFP8_MAX_ROWS = "TRTLLM_K31_OPROJ_MXFP8_MAX_ROWS"
 #: beside the copy.
 ENV_MLA_Q_MXFP8_MAX_ROWS = "TRTLLM_K31_MLA_Q_MXFP8_MAX_ROWS"
 
-#: The largest row bound each opt-in MXFP8 switch takes: the row bound of the kernels that read its copy.
+#: Opt-in, each off when unset or 0: the calls of up to this many rows of one of the DSpark drafter's large
+#: projections run on an MXFP8 copy of its weight, quantized from the BF16 checkpoint weight at load
+#: (``mxfp8_quantize_weight``), through the family's MXFP8 projection (``mxfp8_project``), which also rounds the input
+#: rows to MXFP8 (``K31DSparkDraftModel``'s ``mxfp8_max_rows``). In this order: ``fc`` over the captured target
+#: features, the context rows' [K | V] stack, each layer's stacked [q | k | v] projection of the block decode, each
+#: layer's MLP down projection (before its all-reduce) and the draft head (this rank's shard of the target's LM head,
+#: for the drafted block's logits only, and only where the worker takes greedy draft tokens from the shard: a step
+#: that samples its drafts keeps the BF16 head and does not read the copy). The outputs differ from the BF16
+#: projections', so the drafts do; the target's verification reads none of them. Calls above a bound keep the BF16
+#: weight, which stays resident beside the copy.
+ENV_DSPARK_FC_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_FC_MXFP8_MAX_ROWS"
+ENV_DSPARK_CTX_KV_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_CTX_KV_MXFP8_MAX_ROWS"
+ENV_DSPARK_QKV_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_QKV_MXFP8_MAX_ROWS"
+ENV_DSPARK_DOWN_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_DOWN_MXFP8_MAX_ROWS"
+ENV_DSPARK_HEAD_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_HEAD_MXFP8_MAX_ROWS"
+
+#: The largest row bound of the drafter's MLP down projection on its MXFP8 copy: a rank holds an eighth of the
+#: projection's input columns, and above these rows the BF16 GEMM of so narrow a weight is the faster call.
+DSPARK_DOWN_MXFP8_MAX_ROWS = 40
+
+#: The largest row bound each opt-in MXFP8 switch takes: the row bound of the kernels that read its copy, or fewer
+#: rows where the BF16 call is the faster one above them.
 _MXFP8_SWITCH_MAX_ROWS = {
     ENV_KDA_QKVG_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
     ENV_OPROJ_MXFP8_MAX_ROWS: MXFP8_PUSH_MAX_ROWS,
     ENV_MLA_Q_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_DSPARK_FC_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_DSPARK_CTX_KV_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_DSPARK_QKV_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_DSPARK_DOWN_MXFP8_MAX_ROWS: DSPARK_DOWN_MXFP8_MAX_ROWS,
+    ENV_DSPARK_HEAD_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
 }
 
 
@@ -709,6 +764,18 @@ def _mxfp8_switch_rows(env: str) -> int:
     """The row bound the opt-in MXFP8 switch ``env`` asks for (``_env_rows``): 0 (off), or 1 to the switch's largest
     bound."""
     return _env_rows(env, 1, _MXFP8_SWITCH_MAX_ROWS[env])
+
+
+def _dspark_mxfp8_rows() -> DSparkMxfp8Rows:
+    """The row bounds the DSpark drafter's opt-in MXFP8 switches ask for, each projection's from its own switch:
+    all 0 (the drafter then builds no copy) unless one is set."""
+    return DSparkMxfp8Rows(
+        fc=_mxfp8_switch_rows(ENV_DSPARK_FC_MXFP8_MAX_ROWS),
+        context_kv=_mxfp8_switch_rows(ENV_DSPARK_CTX_KV_MXFP8_MAX_ROWS),
+        qkv=_mxfp8_switch_rows(ENV_DSPARK_QKV_MXFP8_MAX_ROWS),
+        down=_mxfp8_switch_rows(ENV_DSPARK_DOWN_MXFP8_MAX_ROWS),
+        head=_mxfp8_switch_rows(ENV_DSPARK_HEAD_MXFP8_MAX_ROWS),
+    )
 
 
 def _k31_mxfp8_projection_copy(
@@ -5612,6 +5679,12 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             # o_proj, the MLP down projection and fc (split over the ranks) with their all-reduce and the norm after
             # it in two kernel launches each; off unless TRTLLM_K31_DSPARK_TP_FUSIONS=1.
             tp_fusions=dspark_tp_fusions_enabled(),
+            # The large projections on MXFP8 copies of their weights at up to the rows of each one's switch; no
+            # switch set, no copy.
+            mxfp8_max_rows=_dspark_mxfp8_rows(),
+            # Each layer's MLP gate / up projection and its SiLU-and-multiply in one kernel launch; off unless
+            # TRTLLM_K31_DSPARK_GATE_UP_SILU_KERNEL=1.
+            fused_gate_up_silu=dspark_gate_up_silu_kernel_enabled(),
         )
         vocab_size = text_config_of(model_config.pretrained_config).vocab_size
         if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:
@@ -6706,6 +6779,12 @@ class K31DFlashWorker(
         del draft_model
         return None
 
+    def _draft_shard_logits(self, draft_model, head, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's vocab shard of the drafted block's logits, which the vocab-parallel draft tokens read: the
+        LM head's own projection (``head`` is the engine's vocab-parallel head over it)."""
+        del draft_model
+        return head.local_logits(hidden_states)
+
     def _init_ctx_block_offsets(self, draft_kv_cache_manager, pool, L, nkv, hd, page_size) -> bool:
         """Validate the draft KV pool layout and resolve its offset decode constant.
 
@@ -7639,10 +7718,14 @@ class K31DFlashWorker(
                     and not spec_metadata.wants_advanced_draft_sampling
                 ):
                     # Greedy draft tokens straight from this rank's vocab shard
-                    # of the block logits, bit-identical to refining the
-                    # gathered logits and taking the per-position argmax.
+                    # of the block logits (_draft_shard_logits). From the LM
+                    # head's own projection they are bit-identical to refining
+                    # the gathered logits and taking the per-position argmax;
+                    # a worker that reads the shard from a copy of the head
+                    # (the Helix DSpark worker's MXFP8 one) drafts from that
+                    # copy's logits, which differ from the head's.
                     head = vocab_parallel.head
-                    local_block = head.local_logits(gen_hidden_states)
+                    local_block = self._draft_shard_logits(draft_model, head, gen_hidden_states)
                     gen_draft_tokens = vocab_parallel.draft_tokens(
                         draft_model, local_block.view(-1, K, local_block.shape[-1]), inputs
                     )
@@ -8141,6 +8224,17 @@ class K31HelixDSparkWorker(K31DSparkWorkerMixin, K31HelixDFlashWorker):
             attn_metadata.update_for_spec_dec(refresh_device_metadata=False)
             return
         super()._update_metadata_for_draft(attn_metadata)
+
+    def _draft_shard_logits(self, draft_model, head, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's vocab shard of the drafted block's logits on the family drafter's MXFP8 copy of the draft
+        head, where it keeps one that serves these rows (``ENV_DSPARK_HEAD_MXFP8_MAX_ROWS``); the LM head's own
+        projection otherwise, as without the switch. The draft step asks for the shard only where it takes greedy
+        draft tokens from it, so a step that samples its drafts reads the BF16 head whatever the switch says."""
+        if isinstance(draft_model, K31DSparkDraftModel):
+            logits = draft_model.mxfp8_head_logits(head.lm_head, hidden_states)
+            if logits is not None:
+                return logits
+        return super()._draft_shard_logits(draft_model, head, hidden_states)
 
 
 # ====================================================================================================================

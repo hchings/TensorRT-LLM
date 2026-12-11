@@ -1,16 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The helix8 target's DSpark worker (``K31HelixDSparkWorker``), built without its constructor: which refresh of
-the attention metadata its draft step runs.
+the attention metadata its draft step runs, and which projection gives its drafted block's logits.
 
 The family drafter's block decode reads none of the target's attention metadata, so over the Helix DSA metadata the
 draft step refreshes the host side only; another metadata class, another drafter or the switch keeps the engine's
 refresh, and without the option the step says nothing.
+
+The drafted block's logits are this rank's shard of the LM head's projection. Where the family drafter keeps an
+MXFP8 copy of that head (its ``mxfp8_max_rows``), blocks of up to the copy's row bound are projected on it; any
+other block, head or drafter keeps the head's own projection.
 """
 
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -106,3 +111,52 @@ def test_worker_takes_the_option_for_the_family_drafter_only(
     monkeypatch.setenv("TRTLLM_K31_DSPARK_HELIX_HOST_DRAFT_REFRESH", "0")
     worker.set_draft_model(family)
     assert not worker._host_draft_refresh
+
+
+def _vocab_head(lm_head):
+    """The engine's vocab-parallel head as the worker reads it: the LM head, and that head's own projection."""
+    return SimpleNamespace(
+        lm_head=lm_head, local_logits=lambda hidden_states: ("head", hidden_states)
+    )
+
+
+def _drafter_with_a_head_copy(lm_head, max_rows: int):
+    """A family drafter, built without its constructor, that keeps an MXFP8 copy of ``lm_head`` for blocks of up to
+    ``max_rows`` rows. The MXFP8 projection is a stand-in that names its operands."""
+    drafter = modeling.K31DSparkDraftModel.__new__(modeling.K31DSparkDraftModel)
+    torch.nn.Module.__init__(drafter)
+    drafter.lm_head = lm_head
+    drafter._mxfp8_max_rows = modeling.DSparkMxfp8Rows(head=max_rows)
+    drafter._head_mxfp8 = ("values", "scales")
+    drafter._mxfp8_ops = SimpleNamespace(
+        mxfp8_project=lambda x, values, scales: ("copy", x, values, scales)
+    )
+    return drafter
+
+
+def test_draft_logits_read_the_family_drafters_copy_of_the_head_up_to_its_bound() -> None:
+    worker = modeling.K31HelixDSparkWorker.__new__(modeling.K31HelixDSparkWorker)
+    lm_head = object()
+    head = _vocab_head(lm_head)
+    drafter = _drafter_with_a_head_copy(lm_head, 10)
+    block, larger = torch.zeros((10, 8)), torch.zeros((15, 8))
+    kind, rows, values, scales = worker._draft_shard_logits(drafter, head, block)
+    assert (kind, values, scales) == ("copy", "values", "scales") and rows is block
+    # More rows than the bound: the LM head's own projection.
+    kind, rows = worker._draft_shard_logits(drafter, head, larger)
+    assert kind == "head" and rows is larger
+    # The worker of the other layouts asks the head whatever the drafter keeps.
+    kind, rows = modeling.K31DFlashWorker._draft_shard_logits(worker, drafter, head, block)
+    assert kind == "head" and rows is block
+
+
+def test_draft_logits_keep_the_heads_projection_without_a_copy_of_that_head() -> None:
+    worker = modeling.K31HelixDSparkWorker.__new__(modeling.K31HelixDSparkWorker)
+    lm_head = object()
+    head = _vocab_head(lm_head)
+    block = torch.zeros((10, 8))
+    # A family drafter without the switch, one whose copy is of another head, and another drafter.
+    without = modeling.K31DSparkDraftModel.__new__(modeling.K31DSparkDraftModel)
+    for drafter in (without, _drafter_with_a_head_copy(object(), 10), object()):
+        kind, rows = worker._draft_shard_logits(drafter, head, block)
+        assert kind == "head" and rows is block
