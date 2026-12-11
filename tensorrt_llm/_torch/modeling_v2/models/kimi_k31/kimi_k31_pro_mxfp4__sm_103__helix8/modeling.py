@@ -58,8 +58,8 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
 * MLA decode: the query chain beside the indexer. A generation step of up to 384 rows leaves the `q_b` projection to
   the attention op (`DeferredQB`), which runs it with the W_UK absorption and the generation RoPE on the auxiliary
   stream while the calling stream predicts the step's Top-K (`helix_mla_predict`: the indexer logits, this rank's
-  Top-K and the CP merge); the attention call takes that prediction, and the CP combine or the value exchange
-  follows as on one stream;
+  Top-K and the CP merge), from the launch of the indexer logits on where the key-sharded merge serves the step;
+  the attention call takes that prediction, and the CP combine or the value exchange follows as on one stream;
 * DSpark, with `TRTLLM_K31_DSPARK_TP_FUSIONS=1` only: two kernels of that target's drafter, the BF16 push GEMM and
   the finish kernel with the residual add and the RMSNorm (`ops/spec/dspark_push_add_rmsnorm`), under the family's
   drafter;
@@ -337,6 +337,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.common.multi_stream imp
     _record_stream,
     do_multi_stream,
     maybe_execute_in_parallel,
+    runs_in_parallel,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.common.step_contract import (
     check_step_contract,
@@ -2537,7 +2538,13 @@ class K31MLA(nn.Module):
         lengths and the combine's no-op rows, all read on this stream after the join; the query chain reads the
         latent query and appends the new latents), so these are the same kernels on the same inputs as the
         one-stream path: the same bits. With ``ENV_MLA_Q_MXFP8_MAX_ROWS`` set, the chain's ``q_b`` of up to that
-        many rows reads the MXFP8 copy of its weight instead (``_k31_gen_q_b``)."""
+        many rows reads the MXFP8 copy of its weight instead (``_k31_gen_q_b``).
+
+        The chain starts behind the prediction's index logits where the key-sharded merge serves the step, and with
+        the prediction where it launches no such logits: a layer that shares a Top-K, a step of the all-gather merge
+        (``helix_mla_predict``, ``fork_event``). The logits and ``q_b`` each take every SM: launched together they
+        run one after the other, and the Top-K, the push and the merge wait for both. Behind the logits, ``q_b`` and
+        the rest of the chain run beside the launches that follow them instead."""
         num_tokens = q.shape[0]
         md = attn_metadata
         rope = self._rope_generation_buffers(md, num_tokens, q.device)
@@ -2573,11 +2580,15 @@ class K31MLA(nn.Module):
             )
             return fused_q, q_pe
 
+        # Where the two streams fork, the prediction records the fork itself: behind its index logits where the
+        # key-sharded merge serves the step (launched with them, the chain's ``q_b`` would queue with them).
+        fork_event = self.ln_events[0] if runs_in_parallel(self.aux_stream) else None
         predicted, (fused_q, q_pe) = maybe_execute_in_parallel(
             lambda: helix_mla_predict(
                 self,
                 q,
                 md,
+                fork_event=fork_event,
                 attention_input_type=AttentionInputType.generation_only,
                 sparse_backend_args=kwargs.get("sparse_backend_args"),
             ),
@@ -2585,6 +2596,7 @@ class K31MLA(nn.Module):
             self.ln_events[0],
             self.ln_events[1],
             self.aux_stream,
+            fork_recorded_by_fn0=fork_event is not None,
         )
         logger.info_once(
             "Kimi K3.1 MLA: Helix sparse MLA with the query chain beside the indexer",

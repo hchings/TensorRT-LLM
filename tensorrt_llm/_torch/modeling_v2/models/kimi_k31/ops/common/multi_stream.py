@@ -14,7 +14,7 @@ import torch
 
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 
-__all__ = ["do_multi_stream", "maybe_execute_in_parallel"]
+__all__ = ["do_multi_stream", "maybe_execute_in_parallel", "runs_in_parallel"]
 
 
 def _record_stream(obj: Any, stream: torch.cuda.Stream) -> None:
@@ -40,6 +40,21 @@ def _record_stream(obj: Any, stream: torch.cuda.Stream) -> None:
             _record_stream(item, stream)
 
 
+def runs_in_parallel(
+    aux_stream: Optional[torch.cuda.Stream] = None,
+    disable_on_compile: bool = False,
+    *,
+    allow_eager: bool = False,
+) -> bool:
+    """Whether :func:`maybe_execute_in_parallel` runs its two callables on two streams for these arguments, as it
+    decides itself: for a caller whose ``fn0`` records the fork (``fork_recorded_by_fn0``) only where there is one."""
+    return (
+        (do_multi_stream() or allow_eager)
+        and aux_stream is not None
+        and not (disable_on_compile and torch.compiler.is_compiling())
+    )
+
+
 def maybe_execute_in_parallel(
     fn0: Callable,
     fn1: Callable,
@@ -52,8 +67,9 @@ def maybe_execute_in_parallel(
     fork_recorded_by_fn0: bool = False,
 ) -> tuple[Any, Any]:
     """``(fn0(), fn1())``: ``fn0`` on the current stream and ``fn1`` on ``aux_stream``, forked at ``event0`` and joined
-    at ``event1``, when ``do_multi_stream()`` or ``allow_eager`` is on and ``aux_stream`` is given. With
-    ``disable_on_compile``, both functions run on the calling stream during torch.compile tracing.
+    at ``event1``, when ``do_multi_stream()`` or ``allow_eager`` is on and ``aux_stream`` is given
+    (:func:`runs_in_parallel`). With ``disable_on_compile``, both functions run on the calling stream during
+    torch.compile tracing.
     When ``fork_recorded_by_fn0`` is set, ``fn0`` records ``event0`` after preparing its inputs.
 
     ``fn1``'s outputs are allocated in ``aux_stream`` order and read on the calling stream. Outside CUDA-graph capture
@@ -62,12 +78,7 @@ def maybe_execute_in_parallel(
     graph relies on every later use of ``aux_stream`` first waiting for the calling stream, as the next call's
     ``event0.wait()`` does.
     """
-    multi_stream = (
-        (do_multi_stream() or allow_eager)
-        and aux_stream is not None
-        and not (disable_on_compile and torch.compiler.is_compiling())
-    )
-    if multi_stream:
+    if runs_in_parallel(aux_stream, disable_on_compile, allow_eager=allow_eager):
         if not fork_recorded_by_fn0:
             event0.record()
         result0 = fn0()

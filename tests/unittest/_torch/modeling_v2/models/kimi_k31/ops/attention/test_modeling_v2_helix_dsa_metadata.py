@@ -6,7 +6,8 @@ Helix pieces (``helix.py``: ``K31HelixDSAMetadata``, the decode Top-K, the atten
 CPU: the rank-local lengths under Helix, in the indexer K-cache table and in every length-taking preparation step;
 the token-sparse view; the decode Top-K's Helix bounds and CP merge; which deployments and steps the key-sharded
 decode Top-K serves; the family calls and the decode Top-K hook on the engine indexer over FP8 and FP4 index keys;
-the attention call that takes a sparse prediction made ahead of it.
+the attention call that takes a sparse prediction made ahead of it, and where such a prediction records the event
+its caller starts other work on: behind the index logits of the key-sharded merge, else ahead of its launches.
 """
 
 from types import SimpleNamespace
@@ -357,8 +358,6 @@ def test_key_shard_leaves_other_steps_to_the_all_gather_merge(change):
     assert helix._helix_key_shard_top_k(None, 8, md, None, None, None, 3, 30) is False
 
 
-
-
 # --- the combine's no-op rows ---
 
 #: A context request ahead of three generation requests. Verify windows of two rows with per-token bounds: a row
@@ -627,11 +626,11 @@ def test_family_calls_over_fp4_index_keys_carry_the_query_scale(monkeypatch):
 def test_decode_top_k_hook_by_index_key_type(monkeypatch, use_fp4, max_next_n, is_generation):
     """The hook takes windows of up to 8 rows per request over FP8 index keys and 7 over FP4 ones (32 index heads
     per row in the logits kernels' widest tiles, 256 and 224), and over FP4 index keys it gets the query scales of
-    the rows it is called with."""
+    the rows it is called with. Over either it gets the fork event a prediction made ahead handed the metadata."""
     calls = []
 
     def key_shard_top_k(
-        indexer_, max_rows, metadata, q, weights, rows, offset, count, q_scale=None
+        indexer_, max_rows, metadata, q, weights, rows, offset, count, q_scale=None, fork_event=None
     ):
         calls.append(
             dict(
@@ -640,6 +639,7 @@ def test_decode_top_k_hook_by_index_key_type(monkeypatch, use_fp4, max_next_n, i
                 q=q,
                 rows=slice(offset, offset + count),
                 q_scale=q_scale,
+                fork_event=fork_event,
             )
         )
         return True
@@ -649,21 +649,25 @@ def test_decode_top_k_hook_by_index_key_type(monkeypatch, use_fp4, max_next_n, i
     indexer = _EngineIndexer(use_fp4)
     helix._take_family_indexer_calls(indexer)
     helix._take_helix_decode_top_k(indexer)
-    # 3 context rows ahead of 6 generation rows.
-    md = SimpleNamespace(num_ctx_tokens=3, num_tokens=9, helix_spec_row_kv_lens=lambda n: None)
+    # 3 context rows ahead of 6 generation rows, of the family's metadata: a prediction handed it its fork event.
+    md = bare(
+        K31HelixDSAMetadata, num_ctx_tokens=3, num_tokens=9, helix_spec_row_kv_lens=lambda n: None
+    )
+    md.hand_helix_fork_event("the fork event")
     q, q_scale = torch.arange(9), torch.arange(9) + 100
     intermediates = [q, "k", "k_scale", "weights"] + ([q_scale] if use_fp4 else [])
     assert indexer.forward_from_projected(md, "hidden", intermediates, is_generation) is True
     (call,) = calls
     assert call["indexer"] is indexer and call["max_rows"] == max_next_n
     assert torch.equal(call["q"][call["rows"]], q[3:])
+    assert call["fork_event"] == "the fork event"
     if use_fp4:
         assert torch.equal(call["q_scale"][call["rows"]], q_scale[3:])
     else:
         assert call["q_scale"] is None
-    # The scale is the call's: nothing of it outlives the call.
+    # The scale and the event are the call's: nothing of them outlives the call.
     indexer._fill_decode_topk(md, q, "weights", "rows", 3, 6)
-    assert calls[-1]["q_scale"] is None
+    assert calls[-1]["q_scale"] is None and calls[-1]["fork_event"] is None
 
 
 # --- the attention call and a prediction made ahead of it ---
@@ -773,6 +777,204 @@ def test_a_failed_attention_call_drops_the_prediction_made_ahead(monkeypatch):
     assert backend._k31_predicted_topk is None and not md._token_sparse_call
 
 
+# --- the event a prediction made ahead records for its caller's other work ---
+
+
+class _HookBackend:
+    """The engine backend's prediction of a generation-only call of a layer with an indexer: the indexer asks its
+    decode Top-K hook as the Helix attention installs it (``_helix_key_shard_top_k``, with ``max_next_n`` rows per
+    request, over FP4 index keys the query scales, and the fork event the metadata was handed) and, where the hook
+    leaves the step to it, its decode branch scores the rows."""
+
+    def __init__(self, launches: list, rows: int, max_next_n: int = 8, fp4: bool = False) -> None:
+        self.launches = launches
+        self.rows = rows
+        self.max_next_n = max_next_n
+        self.q_scale = torch.zeros(4 + rows, 2) if fp4 else None
+        self.indexer = SimpleNamespace(layer_idx=0)
+
+    def sparse_attn_predict(self, q, k, metadata, forward_args):
+        rows = self.rows
+        taken = helix._helix_key_shard_top_k(
+            self.indexer,
+            self.max_next_n,
+            metadata,
+            torch.zeros(4 + rows, 2, 4),
+            torch.zeros(4 + rows, 2),
+            torch.zeros(4 + rows, 2048, dtype=torch.int32),
+            4,
+            rows,
+            self.q_scale,
+            fork_event=metadata.take_helix_fork_event(),
+        )
+        if not taken:
+            self.launches.append("decode branch")
+        return taken
+
+
+def _fork_event_step(monkeypatch, push_first: bool = False, **backend):
+    """A verify step the key-sharded merge serves, its launches logged in order among the records of the fork event
+    a prediction is handed: (the MLA, the step's metadata, the event, the log). With ``push_first`` the group
+    agreed on the push-first form, which serves the step."""
+    md, rows = _noop_step(True, _helix_rows_set=False)
+    step = _KeyShardStep(monkeypatch, rows)
+    launches = []
+    for name, attr in (
+        ("logits", "cute_dsl_fp8_paged_mqa_logits"),
+        ("logits", "_fp4_paged_mqa_logits_into"),
+        ("top_k", "rubin_topk_decode_cute"),
+        ("pack", "rubin_dsa_key_shard_pack"),
+        ("merge", "rubin_dsa_key_shard_merge"),
+    ):
+        monkeypatch.setattr(helix, attr, lambda *args, _name=name, **kwargs: launches.append(_name))
+    if push_first:
+        step.shard.push_first = "the form the group agreed on"
+
+        def push_first_step(shard, *args):
+            launches.append("push and merge")
+            return True
+
+        monkeypatch.setattr(helix, "helix_key_shard_push_first_step", push_first_step)
+    event = SimpleNamespace(record=lambda: launches.append("event"))
+    mla = SimpleNamespace(mqa=_HookBackend(launches, rows, **backend))
+    return mla, md, event, launches
+
+
+@cpu_only
+@pytest.mark.parametrize("fp4", [False, True], ids=["fp8 index keys", "fp4 index keys"])
+def test_the_key_shard_merge_records_the_event_behind_its_logits(monkeypatch, fp4):
+    """The logits take every SM, so work launched with them queues with them: what waits for the event starts
+    behind the logits and runs beside the local Top-K, the push and the merge."""
+    mla, md, event, launches = _fork_event_step(monkeypatch, fp4=fp4)
+    q = torch.zeros(6, 6)
+    assert helix.helix_mla_predict(mla, q, md, fork_event=event, **_GENERATION) is True
+    assert launches == ["logits", "event", "top_k", "pack", "merge"]
+    # Recorded once, by that prediction only: the same launches without it, from a caller that hands no event
+    # and from the attention call's own prediction.
+    assert md.take_helix_fork_event() is None and not md._token_sparse_call
+    launches.clear()
+    assert helix.helix_mla_predict(mla, q, md, **_GENERATION) is True
+    assert mla.mqa.sparse_attn_predict(q, None, md, None) is True
+    assert launches == ["logits", "top_k", "pack", "merge"] * 2
+
+
+@cpu_only
+def test_the_push_first_step_follows_the_event_behind_the_logits(monkeypatch):
+    """Where the group agreed on the push-first form, the push and the merge are one launch: what waits for the
+    event still starts behind the logits, and runs beside the local Top-K and that launch."""
+    mla, md, event, launches = _fork_event_step(monkeypatch, push_first=True)
+    q = torch.zeros(6, 6)
+    assert helix.helix_mla_predict(mla, q, md, fork_event=event, **_GENERATION) is True
+    assert launches == ["logits", "event", "top_k", "push and merge"]
+    assert md.take_helix_fork_event() is None and not md._token_sparse_call
+    # The same launches from a caller that hands no event.
+    launches.clear()
+    assert helix.helix_mla_predict(mla, q, md, **_GENERATION) is True
+    assert launches == ["logits", "top_k", "push and merge"]
+
+
+@cpu_only
+@pytest.mark.parametrize(
+    "left", ["a window wider than the hook's tile", "no workspace in a capture"]
+)
+def test_a_step_left_to_the_decode_branch_records_the_event_ahead_of_it(monkeypatch, left):
+    """The step's metadata names the key-sharded merge, and the hook leaves the step to the decode branch after
+    all: it launches nothing, and records the event ahead of that branch's logits."""
+    wide = left.startswith("a window")
+    mla, md, event, launches = _fork_event_step(monkeypatch, max_next_n=1 if wide else 8)
+    if not wide:
+        monkeypatch.setattr(helix, "_helix_key_shard", lambda metadata, top_k: None)
+    q = torch.zeros(6, 6)
+    assert helix.helix_mla_predict(mla, q, md, fork_event=event, **_GENERATION) is False
+    assert launches == ["event", "decode branch"]
+    assert md.take_helix_fork_event() is None
+
+
+@cpu_only
+@pytest.mark.parametrize("why", ["a layer that shares a Top-K", "a step of the all-gather merge"])
+def test_a_prediction_with_no_key_shard_logits_ahead_records_the_event_first(monkeypatch, why):
+    """No logits of the key-sharded merge are ahead: the event is recorded before the prediction's first launch,
+    where a caller that hands no event forks, so the caller's other work runs beside every launch of the
+    prediction as it did. Nothing is left for the hook or for the end of the prediction to record."""
+    shares = why.startswith("a layer")
+    mla, backend, md = _predicting_mla(monkeypatch)
+    backend.indexer = None if shares else SimpleNamespace(layer_idx=0)
+    md.helix_key_shard_next_n = 2 if shares else 0
+    records = []
+    predict = backend.sparse_attn_predict
+
+    def predicting(q, k, metadata, forward_args):
+        # What the hook's call would take of the metadata.
+        records.append(("handed", metadata.take_helix_fork_event()))
+        return predict(q, k, metadata, forward_args)
+
+    backend.sparse_attn_predict = predicting
+    event = SimpleNamespace(record=lambda: records.append(("event", len(backend.own))))
+    q = torch.zeros(5, 6)
+    predicted = helix.helix_mla_predict(mla, q, md, fork_event=event, **_GENERATION)
+    assert torch.equal(predicted[0], torch.full((5, 2), 1))
+    assert records == [("event", 0), ("handed", None)]
+    assert md.take_helix_fork_event() is None and not md._token_sparse_call
+
+
+@cpu_only
+@pytest.mark.parametrize("fails", [False, True], ids=["predicted", "failed"])
+def test_a_prediction_that_never_asks_the_merge_records_the_event_before_it_returns(
+    monkeypatch, fails
+):
+    """A step whose metadata names the key-sharded merge, of a layer with an indexer, whose hook is never asked (a
+    reused Top-K, a prediction that fails before it asks): the prediction records the event it still holds once
+    the backend's call is over. The caller's other work waits for it, and the next prediction must not find it."""
+    mla, backend, md = _predicting_mla(monkeypatch)
+    backend.indexer = SimpleNamespace(layer_idx=0)
+    md.helix_key_shard_next_n = 2
+    records = []
+    event = SimpleNamespace(record=lambda: records.append(len(backend.own)))
+    q = torch.zeros(5, 6)
+    if fails:
+        predict = backend.sparse_attn_predict
+
+        def failed(q, k, metadata, forward_args):
+            raise RuntimeError("the prediction failed")
+
+        backend.sparse_attn_predict = failed
+        with pytest.raises(RuntimeError, match="the prediction failed"):
+            helix.helix_mla_predict(mla, q, md, fork_event=event, **_GENERATION)
+        backend.sparse_attn_predict = predict
+        assert records == [0]
+    else:
+        predicted = helix.helix_mla_predict(mla, q, md, fork_event=event, **_GENERATION)
+        assert torch.equal(predicted[0], torch.full((5, 2), 1))
+        # After the backend's prediction, once.
+        assert records == [1]
+    assert md.take_helix_fork_event() is None and not md._token_sparse_call
+    # A prediction without the event records nothing.
+    helix.helix_mla_predict(mla, q, md, **_GENERATION)
+    assert len(records) == 1
+
+
+@cpu_only
+def test_a_hook_that_fails_ahead_of_its_record_keeps_no_event(monkeypatch):
+    """The hook's call took the event, and its logits launch fails: the failure leaves with the event unrecorded.
+    Nothing waits for it (``maybe_execute_in_parallel`` leaves with the failure before its other stream waits),
+    and the metadata keeps none for the next prediction, which records only its own."""
+    mla, md, event, launches = _fork_event_step(monkeypatch)
+    logits = helix.cute_dsl_fp8_paged_mqa_logits
+
+    def failed(*args):
+        raise RuntimeError("the logits failed")
+
+    monkeypatch.setattr(helix, "cute_dsl_fp8_paged_mqa_logits", failed)
+    q = torch.zeros(6, 6)
+    with pytest.raises(RuntimeError, match="the logits failed"):
+        helix.helix_mla_predict(mla, q, md, fork_event=event, **_GENERATION)
+    assert md.take_helix_fork_event() is None and not md._token_sparse_call
+    monkeypatch.setattr(helix, "cute_dsl_fp8_paged_mqa_logits", logits)
+    del launches[:]
+    assert helix.helix_mla_predict(mla, q, md, **_GENERATION) is True
+    assert launches == ["logits", "top_k", "pack", "merge"]
+
+
 @cpu_only
 def test_update_for_spec_dec_can_refresh_the_host_side_only(monkeypatch):
     """``refresh_device_metadata=False`` runs the base's invalidations and sets the host fields, without the engine's
@@ -802,12 +1004,18 @@ def test_update_for_spec_dec_can_refresh_the_host_side_only(monkeypatch):
     metadata = _Metadata.__new__(_Metadata)
     metadata.max_ctx_kv_len, metadata.num_ctx_cached_tokens, metadata.max_gen_seq_len = 9, 4, 3
 
+    # Either refresh is for a draft forward, whose KV lengths differ: the no-op rows a merge of the target
+    # forward handed its combine do not reach it.
+    metadata.hand_helix_noop_rows(torch.zeros(2, dtype=torch.bool))
     metadata.update_for_spec_dec()
     assert calls == ["engine refresh"]
     assert metadata.max_gen_seq_len == 3
+    assert metadata.take_helix_noop_rows(2) is None
 
     calls.clear()
+    metadata.hand_helix_noop_rows(torch.zeros(2, dtype=torch.bool))
     metadata.update_for_spec_dec(refresh_device_metadata=False)
+    assert metadata.take_helix_noop_rows(2) is None
     assert calls == ["base state", "base kv lens", "pool view"]
     assert (metadata.max_ctx_kv_len, metadata.num_ctx_cached_tokens, metadata.max_gen_seq_len) == (
         0,
