@@ -31,6 +31,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import (  # n
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_value import (  # noqa: E402
     helix_value_exchange,
+    helix_value_group_rows,
     helix_value_rows,
     helix_value_workspace,
 )
@@ -344,6 +345,70 @@ def test_rows_are_limited_to_helix_tp1_over_mnnvl():
         assert helix_value_rows(_mapping(**changes), 96, 24) == 0
     # Heads the group cannot share out evenly.
     assert helix_value_rows(_mapping(), 100, 24) == 0
+
+
+class _Comm:
+    """Stands for the communicator of a CP group whose other ranks hold the row limits ``others``."""
+
+    def __init__(self, others):
+        self.others, self.gathered, self.freed = others, [], 0
+
+    def allgather(self, value):
+        self.gathered.append(value)
+        return [value, *self.others]
+
+    def Free(self):
+        self.freed += 1
+
+
+class _Model:
+    """Stands for a model's Helix mapping: TP 1, with the CP group as the repurposed mapping's TP group."""
+
+    tp_size = 1
+
+    def __init__(self):
+        self.repurposed = object()
+
+    def repurpose_helix_cp_to_tp(self):
+        return self.repurposed
+
+
+@pytest.mark.parametrize("mpi", [True, False], ids=["mpi", "process_group"])
+def test_group_rows_are_gathered_once_per_model(monkeypatch, mpi):
+    """``helix_value_group_rows``: the row limits of the group's ranks in rank order, gathered over the communicator
+    of the group's workspace once per model, head count and limit."""
+    import tensorrt_llm._utils as trtllm_utils
+    from tensorrt_llm._torch.distributed import mnnvl_memory
+    from tensorrt_llm._torch.distributed import ops as distributed_ops
+
+    asked = []
+
+    def comm_of(group):
+        asked.append((group, _Comm([24, 96, 24])))
+        return asked[-1][1]
+
+    class Adapter:  # MnnvlMemory's adapter over a process group: the same gather
+        def __init__(self, process_group):
+            self.allgather = process_group.allgather
+
+    monkeypatch.setattr(distributed_ops, "_get_mnnvl_workspace_comm", comm_of)
+    monkeypatch.setattr(trtllm_utils, "mpi_disabled", lambda: not mpi)
+    monkeypatch.setattr(mnnvl_memory, "ProcessGroupComm", Adapter)
+    model, other = _Model(), _Model()
+    assert helix_value_group_rows(model, 96, 24) == (24, 24, 96, 24)
+    # Over the CP group (the repurposed mapping's TP group); a communicator split for the gather is released, a
+    # process group is the group's own.
+    assert len(asked) == 1 and asked[0][0] is model.repurposed
+    assert asked[0][1].gathered == [24] and asked[0][1].freed == (1 if mpi else 0)
+    # The model's other layers get what its first layer gathered. Another limit or another model asks again.
+    assert helix_value_group_rows(model, 96, 24) == (24, 24, 96, 24) and len(asked) == 1
+    assert helix_value_group_rows(model, 96, 40) == (40, 24, 96, 24) and len(asked) == 2
+    assert helix_value_group_rows(other, 96, 24) == (24, 24, 96, 24) and len(asked) == 3
+    assert asked[2][0] is other.repurposed
+    # The model's workspaces stay keyed by its head count.
+    workspace = object()
+    helix_value_module._workspaces_of(model)[96] = workspace
+    assert helix_value_workspace(model, 96, 24, True) is workspace
 
 
 def test_a_model_keeps_its_own_group_workspaces():
