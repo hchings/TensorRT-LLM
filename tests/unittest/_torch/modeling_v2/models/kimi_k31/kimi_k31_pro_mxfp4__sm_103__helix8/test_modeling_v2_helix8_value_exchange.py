@@ -660,7 +660,9 @@ def test_generation_attention_ends_in_the_value_buffer_of_a_served_step(monkeypa
         return served
 
     layer = SimpleNamespace(
-        mapping=SimpleNamespace(has_cp_helix=lambda: True), _helix_value_exchange=exchange
+        mapping=SimpleNamespace(has_cp_helix=lambda: True),
+        _helix_value_exchange=exchange,
+        _k31_helix_one_block_per_row=False,
     )
     forward = modeling.K31MLA._attn_forward_gen
     assert forward(layer, object(), metadata) is latent

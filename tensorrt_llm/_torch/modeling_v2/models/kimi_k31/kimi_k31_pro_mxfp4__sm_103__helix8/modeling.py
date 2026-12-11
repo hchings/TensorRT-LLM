@@ -215,6 +215,15 @@ compiled variants and the group's workspace are the same at every limit. Every r
 same limit: the ranks compare theirs before the first exchange, at an MLA layer's first generation call outside
 CUDA graph capture, and a group that differs fails there on every rank with the variable's name.
 
+**Deterministic attention kernels.** `FORCE_DETERMINISTIC=1` or `FORCE_ATTENTION_KERNEL_DETERMINISTIC=1` turns off
+the attention op's work splits that are sized by the batch. For the Helix sparse MLA the op's kernel selection still
+splits a row's kept keys over several blocks at a step of few rows and merges them in a second kernel, so a row's
+partial follows how many rows share its step. Under either setting the Helix generation calls of the MLA layers
+therefore hold that selection to one block per row (`SparseRuntimeParams.max_num_ctas_per_seq_kv = 1`): one kernel
+launch, whose partials agree with the split kernels' up to the rounding points, not bit for bit. A step of more
+rows than the selection splits runs the kernel it runs without the limit, and a call whose caller preset a limit
+keeps it. Without the settings, and in every context call, the calls are as before.
+
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
 sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents, pipeline parallelism, an EP load
 balancer, MoE backends other than TRTLLM, and speculative decoding other than DFlash2 and DSpark (DSpark confidence
@@ -257,6 +266,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PositionalEmbeddingParams,
     RopeParams,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
@@ -1689,6 +1699,15 @@ def _helix_value_max_rows() -> int:
     return asked or _K31_HELIX_VALUE_MAX_ROWS
 
 
+def _attention_kernel_deterministic() -> bool:
+    """Whether the launch asks for the deterministic attention kernels, as the attention op reads it:
+    ``FORCE_DETERMINISTIC`` or ``FORCE_ATTENTION_KERNEL_DETERMINISTIC`` set to ``1``."""
+    return (
+        os.environ.get("FORCE_DETERMINISTIC") == "1"
+        or os.environ.get("FORCE_ATTENTION_KERNEL_DETERMINISTIC") == "1"
+    )
+
+
 def _helix_value_limit(mapping, heads: int, max_rows: int) -> int:
     """Generation rows up to which the steps of a layer of ``mapping`` take the Helix value exchange: what the
     deployment takes of the layer's row limit ``max_rows`` (``helix_value_rows``; 0 where it does not take the
@@ -1753,6 +1772,10 @@ class K31MLA(nn.Module):
     _k31_helix_value = None
     #: ``(v_b_proj, a copy the kernel can read)`` where the parameter does not lie as the kernel reads it.
     _k31_helix_value_weight: Optional[tuple] = None
+    #: Whether the Helix generation calls hold the op's kernel selection to one block per row over its kept keys
+    #: (``_attn_forward_gen``): off unless __init__ reads the deterministic attention settings
+    #: (``_attention_kernel_deterministic``).
+    _k31_helix_one_block_per_row: bool = False
     #: The opt-in MXFP8 ``q_b`` projection (ENV_MLA_Q_MXFP8_MAX_ROWS): off unless __init__ reads a bound; the copy
     #: of ``q_b_proj``'s weight with its R128c4 scales is built by ``finalize_decode_weights``.
     _q_b_mxfp8_max_rows: int = 0
@@ -1972,6 +1995,9 @@ class K31MLA(nn.Module):
             # The row limit of the Helix value exchange (_helix_value_exchange): the override is read once, here,
             # and a value outside its range fails the build.
             self._k31_helix_value_max_rows = _helix_value_max_rows()
+            # The deterministic attention settings, which the generation calls follow (_attn_forward_gen): read
+            # once, here, as the attention op reads them once.
+            self._k31_helix_one_block_per_row = _attention_kernel_deterministic()
             self.mqa = create_helix_attention(
                 config.attn_backend,
                 self.layer_idx,
@@ -2253,8 +2279,24 @@ class K31MLA(nn.Module):
         With ``value_out`` (the V projection's output buffer of a generation phase) a step the Helix value exchange
         serves ends there: ``value_out`` holds the values of this rank's heads and None is returned
         (``_helix_value_exchange``). ``predicted`` is the Helix call's sparse prediction where the caller made it
-        ahead (``helix_mla_predict``)."""
+        ahead (``helix_mla_predict``).
+
+        Under the deterministic attention settings a Helix generation call holds the op's kernel selection to one
+        block per row over its kept keys (``SparseRuntimeParams.max_num_ctas_per_seq_kv``): the selection then
+        makes no split that it sizes by the step's rows, and launches no second kernel to merge one. A call whose
+        caller preset that limit keeps the caller's carrier and limit."""
         if self.mapping.has_cp_helix():
+            if (
+                self._k31_helix_one_block_per_row
+                and kwargs.get("attention_input_type") == AttentionInputType.generation_only
+            ):
+                carrier = kwargs.get("sparse_runtime_params")
+                if carrier is None or carrier.max_num_ctas_per_seq_kv is None:
+                    # A carrier of the call's own: the backend's prediction may write into it.
+                    kwargs["sparse_runtime_params"] = replace(
+                        SparseRuntimeParams() if carrier is None else carrier,
+                        max_num_ctas_per_seq_kv=1,
+                    )
             partial, stats = helix_mla_partials(
                 self, q, attn_metadata, predicted=predicted, **kwargs
             )
