@@ -616,6 +616,7 @@ from tensorrt_llm._torch.speculative.dflash import (
 )
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker as _EngineDFlashWorker
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+from tensorrt_llm._torch.speculative.fused_accept import MAX_DRAFT_LEN
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm._torch.utils import AuxStreamType, get_per_request_prefill_cuda_graph_flag
@@ -7321,6 +7322,12 @@ class K31DFlashWorker(
         target_tokens = self._sample_tokens_for_batch(
             logits, spec_metadata, num_contexts, batch_size
         )
+        # A forced acceptance count (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, a benchmark setting): the
+        # acceptance launch writes the counts, with the draws of _apply_force_accepted_tokens. None without
+        # one, and in the eager warmup of a CUDA-graph step.
+        force = self._fused_force_params(runtime_draft_len, spec_metadata, target_tokens.device)
+        if force is not None and runtime_draft_len <= MAX_DRAFT_LEN:
+            return strict_accept(target_tokens, draft_tokens, num_contexts, batch_size, force)
         accepted_tokens, num_accepted_tokens = strict_accept(
             target_tokens, draft_tokens, num_contexts, batch_size
         )
