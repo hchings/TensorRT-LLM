@@ -510,20 +510,21 @@ class UnifiedDraftCacheWorkerMixin:
     ) -> dict:
         """The engine's fused generation-step preparation; under Helix, its copy over this rank's pages
         (``_prepare_helix_paged_latent_gen_inputs``). With a unified draft cache, what the ``_max_ctx`` cap drops from
-        this step's lengths first moves the slots' position offsets (on the device, before the preparation advances
-        the lengths; the dummy slot's stays)."""
+        this step's lengths moves the slots' position offsets (on the device, from the lengths before the
+        preparation advances them; the dummy slot's stays): ahead of the engine's preparation, and inside the Helix
+        preparation's own launch."""
+        args = (accepted_tokens, num_accepted_tokens, attn_metadata, spec_metadata, draft_model)
+        args += (total_target_tokens, mask_token_id, trained_mask_embedding)
+        shard = self._helix_shard()
+        if shard is not None:
+            return self._prepare_helix_paged_latent_gen_inputs(*args, shard)
         if self._has_unified_draft_cache():
             gens = slice(attn_metadata.num_contexts, attn_metadata.num_seqs)
             slots = self._batch_to_slot_buffer.tensor[gens]
             dropped = self._ctx_len[slots] + num_accepted_tokens[gens] - self._max_ctx
             dropped = torch.where(slots == self._dummy_slot, 0, dropped.clamp_min(0))
             self._ctx_position_offset.index_add_(0, slots, dropped)
-        args = (accepted_tokens, num_accepted_tokens, attn_metadata, spec_metadata, draft_model)
-        args += (total_target_tokens, mask_token_id, trained_mask_embedding)
-        shard = self._helix_shard()
-        if shard is None:
-            return super()._prepare_paged_latent_gen_inputs(*args)
-        return self._prepare_helix_paged_latent_gen_inputs(*args, shard)
+        return super()._prepare_paged_latent_gen_inputs(*args)
 
     def _prepare_helix_paged_latent_gen_inputs(
         self,
@@ -559,6 +560,7 @@ class UnifiedDraftCacheWorkerMixin:
             width,
             shard.cp_size,
             shard.cp_rank,
+            self._ctx_position_offset if self._has_unified_draft_cache() else None,
         )
         attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = width
 
