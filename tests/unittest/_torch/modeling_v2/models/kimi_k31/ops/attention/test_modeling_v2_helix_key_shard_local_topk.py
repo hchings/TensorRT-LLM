@@ -17,7 +17,10 @@ kernels; a step captured in a CUDA graph (GVR, push, merge) replays on new score
 own call on the family's metadata, the merge also writes the Helix combine's no-op rows (no local KV within a row's
 bound, or nothing kept), which the call's combine takes: bit for bit the rows the combine computes from the same
 step, on verify windows and on one row per request, with either kernel and with ranks on different kernels, and
-replayed from a captured step.
+replayed from a captured step. With the call made as a prediction ahead of the attention call
+(``helix_mla_predict``) and other work started on a second stream behind its logits launch, the step and that work
+write what they write when forked ahead of the prediction, and a captured step replays both on new inputs, the
+other work behind the logits of the step it then holds.
 
 The four-rank run of the whole step is ``test_modeling_v2_helix_key_shard.py``.
 """
@@ -31,7 +34,7 @@ __extra_import_path__ = ["../..", "."]
 from _k31_utils import on_sm  # noqa: E402 — needs the path declared above
 from _rubin_dsa_metadata_util import bare  # noqa: E402 — needs the path declared above
 
-from tensorrt_llm._torch.attention.backends.interface import GraphVariant
+from tensorrt_llm._torch.attention.backends.interface import AttentionInputType, GraphVariant
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import gvr_topk_decode_host
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_key_shard import (
@@ -50,6 +53,9 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (
     rubin_dsa_key_shard_pack as pack_op,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.common.multi_stream import (
+    maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 
@@ -943,6 +949,21 @@ class _HookGroup:
                 noop_rows.fill_(True)
         self.launched.update(gvr=0, radix=0)
 
+    def call(self, rank: int, fork_event=None) -> bool:
+        """One rank's call of the step, as the engine indexer's decode Top-K hook makes it: with the fork event of
+        a prediction made ahead of the attention call, where there is one."""
+        return helix._helix_key_shard_top_k(
+            self.indexer,
+            8,
+            self.metadata[rank],
+            self.q,
+            self.weights,
+            self.topk[rank],
+            _CTX_ROWS,
+            _NOOP_ROWS,
+            fork_event=fork_event,
+        )
+
     def step(self, kernels) -> None:
         """A step of the group with each rank's local Top-K on ``kernels``: every rank's call, then every rank's
         merge; then each rank's no-op rows as its combine takes them from the merge (the workspace's rows, with no
@@ -950,10 +971,8 @@ class _HookGroup:
         out, on the step's stream."""
         self.kernels = kernels
         rows = _NOOP_ROWS
-        for metadata, out in zip(self.metadata, self.topk):
-            assert helix._helix_key_shard_top_k(
-                self.indexer, 8, metadata, self.q, self.weights, out, _CTX_ROWS, rows
-            )
+        for rank in range(_WORLD):
+            assert self.call(rank)
         for args, kwargs in self.merges:
             assert kwargs == dict(failing_only=True)
             merge_op(*args, **kwargs)
@@ -1043,3 +1062,215 @@ def test_a_captured_step_replays_the_no_op_rows(monkeypatch, step):
         group.reset()
         graph.replay()
         group.check(*state, f"replay, rows moved by {shift}")
+
+
+# --- GPU: other work started behind the step's logits ---
+
+#: The other work of a rank: a copy of this many logits a row, then a GEMM of this many columns on its own buffers.
+_CHAIN = 64
+_PROBE = 8
+#: What a workspace holds for logits until the step's logits launch writes them.
+_NOT_LAUNCHED = 0.0
+#: The logits launch of a rank holds the GPU for this many GEMMs of this size before it writes the scores, as the
+#: logits kernel holds it while other work is ready: long against the copy that probes the scores, so a fork
+#: recorded ahead of the logits by mistake most likely shows in the probe (nothing orders the two launches there).
+_BUSY = 4096
+_BUSY_LAUNCHES = 8
+#: Where a rank's other work starts. Behind the step's logits launch: the prediction records the fork there
+#: (``fork_event``).
+_BEHIND = "behind the logits"
+#: Forked ahead of the prediction, as a caller that hands no event forks: the other work and the logits launch
+#: run beside each other, either one first.
+_AHEAD = "forked ahead"
+#: Run to its end before the prediction's first launch, which only a fork ahead of the logits allows: the control.
+_FIRST = "the other work first"
+
+
+class _ForkedGroup(_HookGroup):
+    """``_HookGroup`` with each rank's call made as a target makes it beside other work: on the calling stream the
+    prediction ahead of the attention call (``helix.helix_mla_predict``, whose backend asks the hook with the fork
+    event the metadata was handed), and on a second stream a chain on the rank's own buffers, forked and joined by
+    ``maybe_execute_in_parallel``. ``order`` is where the chain starts: behind the logits launch, where the
+    prediction records its ``fork_event`` (``_BEHIND``); forked ahead of the prediction, as a caller that hands no
+    event forks (``_AHEAD``); or, as the control, run to its end before the prediction's first launch (``_FIRST``).
+
+    The logits launch is a real one: GEMMs on scratch buffers that hold the GPU, then a copy of the rank's scores,
+    staged by ``load``, into the workspace, which ``reset`` leaves without them. The chain starts with a copy of
+    each row's first logits, the probe, and ends with a GEMM of small integers (exact in float32). Behind the
+    logits the probe reads the step's scores, whatever the timing: the stream order holds it there. Run first it
+    reads none, as a fork ahead of the logits allows. Forked ahead of the prediction nothing orders the probe and
+    the scores, so the probe is not checked there.
+    """
+
+    def __init__(self, monkeypatch, next_n: int):
+        super().__init__(monkeypatch, next_n)
+        rows = _NOOP_ROWS
+        self.order = _BEHIND
+        self.side = torch.cuda.Stream()
+        # A fork and a join of each rank's own, as each MLA layer has.
+        self.events = [(torch.cuda.Event(), torch.cuda.Event()) for _ in range(_WORLD)]
+
+        def buffers(*shape):
+            return [torch.zeros(shape, device="cuda") for _ in range(_WORLD)]
+
+        self.staged = buffers(rows, _WIDTH)
+        staged = {
+            ws.local_logits.data_ptr(): scores for ws, scores in zip(self.workspaces, self.staged)
+        }
+        busy = torch.ones(_BUSY, _BUSY, device="cuda")
+        busy_out = torch.empty(_BUSY, _BUSY, device="cuda")
+
+        def logits(*args):
+            for _ in range(_BUSY_LAUNCHES):
+                torch.matmul(busy, busy, out=busy_out)
+            args[-1].copy_(staged[args[-1].data_ptr()])
+
+        monkeypatch.setattr(helix, "cute_dsl_fp8_paged_mqa_logits", logits)
+        gen = torch.Generator().manual_seed(3)
+        self.chain_weight = torch.randint(-4, 5, (_CHAIN, _CHAIN), generator=gen).float().cuda()
+        self.chain_in = buffers(rows, _CHAIN)
+        self.chain_out = buffers(rows, _CHAIN)
+        self.probe = buffers(rows, _PROBE)
+
+    def load(self, gen, shift: int = 0):
+        """A new step: also the scores the logits launch writes and the other work's inputs."""
+        state = super().load(gen, shift)
+        for staged, scores, chain_in in zip(self.staged, state[0], self.chain_in):
+            staged.copy_(scores)
+            chain_in.copy_(torch.randint(-4, 5, chain_in.shape, generator=gen).float())
+        return state
+
+    def reset(self) -> None:
+        super().reset()
+        for ws, chain_out, probe in zip(self.workspaces, self.chain_out, self.probe):
+            ws.local_logits[:_NOOP_ROWS].fill_(_NOT_LAUNCHED)
+            chain_out.fill_(-7)
+            probe.fill_(-7)
+
+    def chain(self, rank: int) -> None:
+        self.probe[rank].copy_(self.workspaces[rank].local_logits[:_NOOP_ROWS, :_PROBE])
+        torch.matmul(self.chain_in[rank], self.chain_weight, out=self.chain_out[rank])
+
+    def call(self, rank: int, fork_event=None) -> bool:
+        """One rank's call, made by a prediction ahead of the attention call beside the rank's other work: the
+        hook's event is the one that prediction hands it."""
+        assert fork_event is None
+        fork, join = self.events[rank]
+        hook = super().call
+        # A layer with an indexer, whose hook takes the fork event the prediction handed the step's metadata.
+        mla = SimpleNamespace(
+            mqa=SimpleNamespace(
+                indexer=self.indexer,
+                sparse_attn_predict=lambda q, k, metadata, forward_args: hook(
+                    rank, metadata.take_helix_fork_event()
+                ),
+            )
+        )
+
+        def predict(fork_event=None):
+            return helix.helix_mla_predict(
+                mla,
+                self.q,
+                self.metadata[rank],
+                fork_event=fork_event,
+                attention_input_type=AttentionInputType.generation_only,
+            )
+
+        if self.order == _FIRST:
+            fork.record()
+            with torch.cuda.stream(self.side):
+                fork.wait()
+                self.chain(rank)
+            self.side.synchronize()
+            return predict()
+        behind = self.order == _BEHIND
+        taken, _ = maybe_execute_in_parallel(
+            lambda: predict(fork if behind else None),
+            lambda: self.chain(rank),
+            fork,
+            join,
+            self.side,
+            allow_eager=True,
+            fork_recorded_by_fn0=behind,
+        )
+        return taken
+
+    def check_chain(self, why: str) -> None:
+        """Every rank's other work wrote its GEMM. Started behind the logits, every rank's probe read the step's
+        scores; run before the prediction, every rank's probe read none: the probe tells the two apart."""
+        torch.cuda.synchronize()
+        weight = self.chain_weight.cpu()
+        for rank in range(_WORLD):
+            want = self.chain_in[rank].cpu() @ weight
+            assert torch.equal(self.chain_out[rank].cpu(), want), f"{why}, rank {rank}: the GEMM"
+            scores = self.staged[rank][:, :_PROBE].cpu()
+            assert bool((scores != _NOT_LAUNCHED).all())
+            probe = self.probe[rank].cpu()
+            if self.order == _BEHIND:
+                assert torch.equal(probe, scores), (
+                    f"{why}, rank {rank}: the other work did not start behind the logits"
+                )
+            elif self.order == _FIRST:
+                assert bool((probe == _NOT_LAUNCHED).all()), (
+                    f"{why}, rank {rank}: the probe does not show work that ran ahead of the logits"
+                )
+
+    def written(self):
+        """What a step and its other work wrote, of every rank."""
+        torch.cuda.synchronize()
+        return [
+            buffer.clone()
+            for buffers in (self.topk, self.row_lens, self.merged, self.computed, self.chain_out)
+            for buffer in buffers
+        ]
+
+
+@on_gpu
+@pytest.mark.parametrize("step", list(_NOOP_STEPS), ids=list(_NOOP_STEPS))
+def test_other_work_behind_the_logits_leaves_the_step_as_forked_ahead(monkeypatch, step):
+    """Work a caller starts on the prediction's ``fork_event`` runs behind the logits launch and beside the local
+    Top-K, the push and the merge: its probe reads the step's scores on every rank, and none where the work ran
+    ahead of the logits. It shares no buffer with them: every rank's rows, kept counts and no-op rows are the
+    reference's and the other work's output is its own, bit for bit what both write when the caller forks ahead of
+    the prediction, whichever of the two then runs first."""
+    group = _ForkedGroup(monkeypatch, _NOOP_STEPS[step])
+    state = group.load(torch.Generator().manual_seed(60 + group.next_n))
+    kernels = _GROUP_KERNELS["ranks on different kernels"]
+    written = {}
+    for order in (_AHEAD, _BEHIND, _FIRST):
+        group.order = order
+        group.reset()
+        group.step(kernels)
+        group.check(*state, order)
+        group.check_chain(order)
+        written[order] = group.written()
+    ahead, behind, first = written.values()
+    assert len(ahead) == len(behind) == len(first) == 5 * _WORLD
+    assert all(torch.equal(a, b) and torch.equal(a, c) for a, b, c in zip(ahead, behind, first))
+
+
+@on_gpu
+@pytest.mark.parametrize("step", list(_NOOP_STEPS), ids=list(_NOOP_STEPS))
+def test_a_captured_step_replays_the_other_work_behind_its_logits(monkeypatch, step):
+    """A decode graph holds the fork behind the logits launch: on every replay the other stream's work starts
+    once that launch wrote the logits of the step the graph then holds, and the step's rows, counts and no-op
+    rows are that step's."""
+    group = _ForkedGroup(monkeypatch, _NOOP_STEPS[step])
+    gen = torch.Generator().manual_seed(70 + group.next_n)
+    kernels = _GROUP_KERNELS["ranks on different kernels"]
+    # An eager step first, as the engine's warm-up runs one ahead of every capture.
+    state = group.load(gen)
+    group.reset()
+    group.step(kernels)
+    group.check(*state, "eager")
+    group.check_chain("eager")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        group.step(kernels)
+    for shift in (0, 1, 6):
+        if shift:
+            state = group.load(gen, shift)
+        group.reset()
+        graph.replay()
+        group.check(*state, f"replay, rows moved by {shift}")
+        group.check_chain(f"replay, rows moved by {shift}")
