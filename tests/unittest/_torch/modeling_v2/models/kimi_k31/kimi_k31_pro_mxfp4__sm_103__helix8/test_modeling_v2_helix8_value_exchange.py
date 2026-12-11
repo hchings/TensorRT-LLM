@@ -6,7 +6,9 @@ attention that hands it the output buffer), on a stand-in layer and one sm_103 G
 The CP 8 group is emulated on the device: the peers' push-only launches, then the layer's launch through the route.
 The route's result must be the bits of the same launch made directly, a step it does not serve must launch, take
 and record nothing, and what only one rank can see (a tensor's place in memory, its no-op rows) must never make it
-leave an exchange its peers run. The row limit is the target's unless ``ENV_HELIX_VALUE_MAX_ROWS`` asks for
+leave an exchange its peers run. The no-op rows a step's Top-K merge handed its combine are the route's only once
+the step is its own: a served step takes them and the kernel reads them where they lie, a step it turns down
+leaves them to the generic combine. The row limit is the target's unless ``ENV_HELIX_VALUE_MAX_ROWS`` asks for
 another one, which the constructor reads; it is each rank's own setting, so the layer's first generation call
 outside CUDA graph capture asks what the CP group's ranks hold and fails on a group that differs.
 """
@@ -27,8 +29,14 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import ( 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__helix8 import (  # noqa: E402, E501
     modeling,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata import (  # noqa: E402
+    HelixDSAMetadataMixin,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_packed_proj import (  # noqa: E402
     PACKED_GATE_OUT,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import (  # noqa: E402
+    helix_combine_noop_rows,
 )
 
 __extra_import_path__ = [".."]
@@ -85,11 +93,28 @@ def _push_peers(group, case, slot):
         group[r].run(partial, stat, mask, None, weight, slot, do_merge=False)
 
 
+class _Metadata(HelixDSAMetadataMixin, SimpleNamespace):
+    """What the route and the combine read of a Helix DSA metadata, with the family's own hand-off of the no-op
+    rows."""
+
+
 def _metadata(bounds, num_contexts=0):
-    """A step's metadata as the route reads it: the per-token bounds whose zeros are this rank's no-op rows."""
-    return SimpleNamespace(
-        num_contexts=num_contexts, helix_kv_bounds=bounds, _helix_spec_tokens_valid=True
+    """A step's metadata as the route reads it: the per-token bounds whose zeros are this rank's no-op rows, and no
+    token-sparse rows."""
+    return _Metadata(
+        num_contexts=num_contexts,
+        helix_kv_bounds=bounds,
+        _helix_spec_tokens_valid=True,
+        _helix_num_rows=0,
     )
+
+
+def _handed(metadata, rows):
+    """Hand ``metadata`` the no-op rows of a step as its Top-K merge does: the leading rows of a longer bool buffer.
+    None of them is set, unlike the rows the step's bounds give."""
+    noop_rows = torch.zeros(rows + 3, dtype=torch.bool, device="cuda")[:rows]
+    metadata.hand_helix_noop_rows(noop_rows)
+    return noop_rows
 
 
 def _layer(group, v_full, rows=ROWS, *, gate=True, layer_idx=7):
@@ -168,6 +193,45 @@ def test_route_runs_the_exchange(with_gate):
     assert group[0].armed()
 
 
+def test_route_takes_the_no_op_rows_the_merge_handed(monkeypatch):
+    """A served step takes the no-op rows its Top-K merge handed, in place of computing them, and the exchange's
+    kernel reads them where the merge wrote them. The step's bounds have no zero here, so rows computed from them
+    would hold no no-op row: the result is the launch made with the handed rows, and not the one made without a
+    no-op row."""
+    group = _group()
+    case = _inputs(ROWS, 17)
+    layer, _ = _layer(group, case[3], gate=False)
+    partial, stat, mask, weight = _of(0, *case)
+    assert bool(mask.any()) and not bool(mask.all())
+    metadata = _metadata(torch.ones_like(case[2][0]))
+    handed = _handed(metadata, ROWS)
+    handed.copy_(mask)
+    output = _output()
+    given = []
+    exchange = modeling.helix_value_exchange
+
+    def spy(workspace, partial, stats, noop_rows, *rest):
+        given.append(noop_rows)
+        return exchange(workspace, partial, stats, noop_rows, *rest)
+
+    monkeypatch.setattr(modeling, "helix_value_exchange", spy)
+
+    _push_peers(group, case, 2)
+    assert route(layer, case[0][0], case[1][0], metadata, output)
+    assert len(given) == 1 and given[0].data_ptr() == handed.data_ptr()
+    assert given[0].dtype == torch.bool and given[0].numel() == ROWS
+    # Taken: a later combine of this metadata computes its rows.
+    assert metadata.take_helix_noop_rows(ROWS) is None
+    _push_peers(group, case, 0)
+    expect = group[0].run(partial, stat, mask, None, weight, 0)
+    torch.testing.assert_close(output, expect, rtol=0, atol=0)
+    _push_peers(group, case, 1)
+    without = group[0].run(partial, stat, torch.zeros_like(mask), None, weight, 1)
+    assert not torch.equal(output, without)
+    torch.cuda.synchronize()
+    assert group[0].armed()
+
+
 def test_route_copies_what_only_this_rank_lays_out_differently():
     """Tensors the kernel cannot read where they lie (a partial or statistics at an odd offset, an output with a
     head axis) are copied: a rank must not leave an exchange its peers run."""
@@ -209,6 +273,8 @@ def test_route_copies_what_only_this_rank_lays_out_differently():
     ],
 )
 def test_route_declines(case_name, monkeypatch):
+    """A step the route does not serve launches, takes and records nothing. The no-op rows its Top-K merge handed
+    are still there for the generic combine, which takes them in place of computing them."""
     rows = 30 if case_name == "too_many_rows" else ROWS
     group = _group(rows_max=4 if case_name == "more_rows_than_a_launch_serves" else 48)
     case = _inputs(rows, 5)
@@ -232,8 +298,10 @@ def test_route_declines(case_name, monkeypatch):
         monkeypatch.setattr(modeling, "is_in_breakable_cuda_graph", lambda: True)
     packed = getattr(layer, PACKED_GATE_OUT)
     recorded = (group[0].last_slot, group[0].last_position)
+    handed = _handed(metadata, rows)
     assert not route(layer, partial, stat, metadata, _output(rows))
     _untouched(layer, group, packed, recorded)
+    assert helix_combine_noop_rows(metadata, rows) is handed
 
 
 def test_route_sets_up_the_group_workspace_in_its_first_step(monkeypatch):
@@ -261,10 +329,14 @@ def test_route_sets_up_the_group_workspace_in_its_first_step(monkeypatch):
     output = _output()
     assert not route(layer, case[0][0], case[1][0], _metadata(case[2][0]), output)
     assert asked == [] and layer._k31_helix_value_rows is None and layer._k31_helix_value is None
-    # Nor does a layer that knows its limit set the workspace up there.
+    # Nor does a layer that knows its limit set the workspace up there; the step's handed no-op rows stay for the
+    # generic combine.
     layer._k31_helix_value_rows = 16
-    assert not route(layer, case[0][0], case[1][0], _metadata(case[2][0]), output)
+    metadata = _metadata(case[2][0])
+    handed = _handed(metadata, ROWS)
+    assert not route(layer, case[0][0], case[1][0], metadata, output)
     assert asked == [] and layer._k31_helix_value is None
+    assert helix_combine_noop_rows(metadata, ROWS) is handed
     layer._k31_helix_value_rows = None
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -520,7 +592,11 @@ def test_route_keeps_the_generic_combine_after_a_failed_setup(monkeypatch):
     monkeypatch.setattr(modeling, "helix_value_workspace", lambda *args: asked.append(args))
     packed = getattr(layer, PACKED_GATE_OUT)
     for _ in range(2):
-        assert not route(layer, case[0][0], case[1][0], _metadata(case[2][0]), _output())
+        metadata = _metadata(case[2][0])
+        handed = _handed(metadata, ROWS)
+        assert not route(layer, case[0][0], case[1][0], metadata, _output())
+        # The step is the generic combine's, with the no-op rows its merge handed.
+        assert helix_combine_noop_rows(metadata, ROWS) is handed
     # Asked once; the layer is off from then on, on every rank.
     assert len(asked) == 1 and layer._k31_helix_value_rows == 0
     _untouched(layer, group, packed, (None, None))
@@ -536,7 +612,13 @@ def test_route_fails_on_a_noop_mask_that_misses_rows():
     metadata = _metadata(case[2][0][: ROWS - 1])
     with pytest.raises(ValueError, match="no-op mask"):
         route(layer, case[0][0], case[1][0], metadata, _output())
-    _untouched(layer, group, packed, (None, None))
+    # The route reads the rows once the step is the exchange's, so the step's slot is recorded; nothing was
+    # launched, and the gate is still pending.
+    assert (group[0].last_slot, group[0].last_position) == (2, layer.layer_idx)
+    assert getattr(layer, PACKED_GATE_OUT) is packed
+    assert layer._k31_output_gate_fused is None
+    torch.cuda.synchronize()
+    assert group[0].armed()
     # A step every rank turns down (here: the deployment does not take the exchange) leaves the mask to the
     # generic combine.
     layer._k31_helix_value_rows = 0

@@ -15,6 +15,15 @@ local Top-K, over a workspace whose rows can hold a long request and with the st
 for long requests runs them: a step of up to 12 rows then takes its local Top-K on the deterministic GVR, a larger
 one on the radix kernel.
 
+Every step runs on the family's Helix metadata: its merge also writes the Helix combine's no-op rows (no local KV
+within a row's bound, or nothing kept), which the step's combine takes, and they must equal both the merge
+reference's mask and the rows the combine computes from the same step, as it did before. The combine is the family
+entry the general targets and the helix8 target's generic path call (``helix_target_combine``), over the group's
+fifo v2 exchange: its sender reads the rows where the merge wrote them, every rank's partials are poisoned in its
+own no-op rows, and the result must be the entry's reference and, bit for bit, the result of a second combine that
+computes the rows. One cell starves a rank: none of its keys of the longest request is in a row's Top-K, so its step
+has rows without local KV, rows of local KV that kept nothing, and rows that keep keys.
+
 Over FP4 index keys (``sparse_attention_config.indexer_k_dtype: fp4``) the same steps score with the engine's CuTe
 DSL FP4 paged logits, written into the merge workspace: the workspace's logits must equal, bit for bit, the logits
 of the engine's FP4 op that the all-gather path calls on the same inputs (and the exact values), and the rows and
@@ -52,6 +61,8 @@ _SHORT_LENS = (40, 9, 30)
 _TWO_LENS = (9000, 300)
 #: The largest step, in rows, whose local Top-K can run on the GVR (``helix._KEY_SHARD_GVR_MAX_ROWS``).
 _GVR_ROWS = 12
+#: The step's combine: real and padded attention heads (12 a rank, as a helix8 rank owns) and the latent width.
+_C_HEADS, _C_PADDED, _C_LATENT = 48, 64, 512
 #: Pages of a sequence on a rank whose workspace rows can hold a long request (``helix._KEY_SHARD_GVR_MIN_KEYS``).
 _LONG_BLOCKS = 320
 #: Rows of the context request ahead of the generation rows.
@@ -169,19 +180,33 @@ def _fp4_paged_cache(codes, exps, gen: torch.Generator):
 
 
 def _rank_step(
-    lens: tuple, next_n: int, seed: int, fp4: bool = False, long_graph: bool = False
+    lens: tuple,
+    next_n: int,
+    seed: int,
+    fp4: bool = False,
+    long_graph: bool = False,
+    starved: int = -1,
 ) -> dict:
     """One rank's two steps of a cell; runs inside an MPI pool worker. ``fp4``: over FP4 index keys.
     ``long_graph``: over a workspace whose rows can hold a long request, as a decode graph captured for long
-    requests runs the steps."""
+    requests runs the steps. ``starved``: the rank whose keys of the first request score 0 where every other key
+    scores above it (FP8 index keys). Also returns the kinds of rows the rank's steps held, as (no local KV within
+    the row's bound, nothing kept)."""
     import tensorrt_llm
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import helix
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata import (
+        HelixDSAMetadataMixin,
+    )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_dsa_key_shard import (
         rubin_dsa_key_shard_merge,
         rubin_dsa_key_shard_sync,
     )
     from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
     from tensorrt_llm.mapping import Mapping
+
+    class _Metadata(HelixDSAMetadataMixin, SimpleNamespace):
+        """What the step reads of a Helix DSA metadata, over the family's own token-sparse row lengths, per-token
+        bounds and no-op rows."""
 
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
@@ -198,7 +223,7 @@ def _rank_step(
     num_sms = torch.cuda.get_device_properties(rank).multi_processor_count
     # The rows per request the hook takes, as ``_take_helix_decode_top_k`` fixes them.
     max_next_n = (helix._fp4_max_n_tile() if fp4 else helix.MAX_N_TILE) // HEADS
-    fails = []
+    fails, kinds = [], set()
     for step in range(2):
         if fp4:
             keys, scales, q, w, (key_codes, key_exps, q_codes, q_exps) = _fp4_group_step(
@@ -208,6 +233,11 @@ def _rank_step(
             keys, scales, q, w = _group_step(lens, next_n, seed + step)
         # What each rank holds of each request, and how much of it each row sees.
         owned = [[_owned(n, r) for n in lens] for r in range(WORLD)]
+        if starved >= 0:
+            # No weight is negative, so no key scores below 0; the starved rank's keys of the first request are
+            # zero vectors, which score exactly 0.
+            w = w.abs()
+            keys[0][owned[starved][0]] = 0
         seen = [n - next_n + t + 1 for n in lens for t in range(next_n)]
         bounds = [
             torch.tensor(
@@ -226,9 +256,11 @@ def _rank_step(
             exact = (score * w[req].double().cuda()[:, :, None]).sum(1).float().cpu()
             for r in range(WORLD):
                 local_logits[r][req, : owned[r][b].numel()] = exact[:, owned[r][b]]
-        want_rows, want_counts, _ = rubin_dsa_key_shard_merge.reference(
-            local_logits, bounds, rank, TOP_K, None
+        # The reference's mask over this rank's row bounds: the Helix combine's no-op rows.
+        want_rows, want_counts, want_noop = rubin_dsa_key_shard_merge.reference(
+            local_logits, bounds, rank, TOP_K, bounds[rank]
         )
+        kinds |= set(zip((bounds[rank] == 0).tolist(), (want_counts == 0).tolist()))
 
         # This rank's step: its own keys in a paged cache, behind a context request's rows.
         gen = torch.Generator().manual_seed(seed + 100 * rank + step)
@@ -248,7 +280,7 @@ def _rank_step(
         local_lens = torch.tensor([o.numel() for o in owned[rank]], dtype=torch.int32).cuda()
         row_lens = torch.full((1 + rows,), -7, dtype=torch.int32, device="cuda")
         my_bounds = bounds[rank].cuda()
-        metadata = SimpleNamespace(
+        metadata = _Metadata(
             mapping=mapping,
             enable_helix=True,
             kv_cache_manager=SimpleNamespace(
@@ -271,9 +303,19 @@ def _rank_step(
             num_tokens=_CTX_ROWS + rows,
             is_ragged_verify=False,
             indexer_schedule_stale=False,
-            # A plain decode step carries no per-token bounds: each row sees all its request's local keys.
-            helix_spec_row_kv_lens=lambda n: my_bounds[:n] if next_n > 1 else None,
-            helix_sparse_row_lens_dest=lambda n: row_lens[1 : 1 + n],
+            # A plain decode step carries no per-token bounds: each row sees all its request's local keys, and
+            # the combine reads its zero-KV rows from the requests' local KV lengths.
+            _helix_spec_tokens_valid=next_n > 1,
+            helix_kv_bounds=my_bounds,
+            kv_lens_cuda=torch.cat([local_lens.new_tensor([77]), local_lens]),
+            seq_lens_cuda=torch.tensor(
+                [_CTX_ROWS] + [next_n] * num_gen, dtype=torch.int32, device="cuda"
+            ),
+            # The token-sparse rows: the context request's, then one per generation row, whose lengths the
+            # merge writes.
+            helix_row_kv_lens_cuda=row_lens,
+            _helix_num_rows=1 + rows,
+            _helix_rows_set=False,
             gen_indexer_kv_lens_cuda_runtime=local_lens,
             indexer_k_cache_block_offsets=table,
             scheduler_metadata_buffer=get_paged_mqa_logits_metadata(
@@ -316,8 +358,11 @@ def _rank_step(
             # A window wider than the logits tile: the hook leaves the rows to the engine's decode branch.
             if taken or not bool((out == -7).all()) or not bool((row_lens == -7).all()):
                 fails.append((step, "took or wrote a window wider than the logits tile"))
+            if metadata.take_helix_noop_rows(rows) is not None:
+                fails.append((step, "handed no-op rows of a step it did not take"))
             continue
-        ws = helix._helix_key_shard(metadata, TOP_K).ws
+        shard = helix._helix_key_shard(metadata, TOP_K)
+        ws = shard.ws
         # A server's ranks meet again at the Helix exchange of the layer's attention outputs before any of them
         # scores the next layer; here they meet on the host.
         rubin_dsa_key_shard_sync(ws)
@@ -330,6 +375,76 @@ def _rank_step(
             fails.append((step, "counts"))
         if not bool((out[:_CTX_ROWS] == -7).all()) or int(row_lens[0]) != -7:
             fails.append((step, "wrote outside the generation rows"))
+        # The step's combine, as the general targets and the helix8 target's generic path make it: the family entry
+        # over the group's fifo v2 exchange, on the step's metadata. It takes the merge's no-op rows, once, and the
+        # exchange's sender reads them where the merge wrote them. Every rank's partials are poisoned in its own
+        # no-op rows (and in the padding heads), so a rank that sent a row it should not shows on every rank. A
+        # second combine computes the rows from the step's bounds and kept counts, as every combine did before.
+        noops = torch.stack(
+            [
+                rubin_dsa_key_shard_merge.reference(local_logits, bounds, r, TOP_K, bounds[r])[2]
+                for r in range(WORLD)
+            ]
+        ).cuda()
+        group_gen = torch.Generator(device="cuda").manual_seed(seed + 31 * step)
+        partials = torch.randn(
+            WORLD, rows, _C_PADDED, _C_LATENT, generator=group_gen, device="cuda"
+        ).bfloat16()
+        stats = torch.randn(WORLD, rows, _C_PADDED, 2, generator=group_gen, device="cuda")
+        stats[..., 1] = stats[..., 1].abs() + 1
+        partials[noops] = float("nan")
+        partials[:, :, _C_HEADS:] = float("nan")
+        reference_stats = stats[:, :, :_C_HEADS].clone()
+        reference_stats[..., 0].masked_fill_(noops[:, :, None], -torch.inf)
+        reference_stats[..., 1].masked_fill_(noops[:, :, None], 0)
+        # What the exchange is given as its no-op rows, call by call.
+        given = []
+        post_process = helix._helix_post_process
+
+        def spied(*args, zero_kv_mask=None, **kwargs):
+            given.append(zero_kv_mask)
+            return post_process(*args, zero_kv_mask=zero_kv_mask, **kwargs)
+
+        helix._helix_post_process = spied
+        try:
+            with torch.inference_mode():
+                expected = helix.helix_target_combine.reference(
+                    partials[:, :, :_C_HEADS], reference_stats, rank
+                )
+                combined = [
+                    helix.helix_target_combine(
+                        partials[rank].flatten(1),
+                        stats[rank],
+                        mapping,
+                        _C_HEADS,
+                        _C_LATENT,
+                        metadata,
+                        None,
+                        None,
+                    ).clone()
+                    for _ in range(2)
+                ]
+        finally:
+            helix._helix_post_process = post_process
+        torch.cuda.synchronize()
+        merged, computed = given
+        if merged.data_ptr() != shard.noop_rows.data_ptr():
+            fails.append((step, "the combine did not take the merge's no-op rows"))
+        if computed.data_ptr() == shard.noop_rows.data_ptr():
+            fails.append((step, "a second combine took the merge's no-op rows"))
+        if merged.shape != (rows,) or not torch.equal(merged, computed):
+            fails.append((step, "the merge's no-op rows are not the combine's"))
+        if not torch.equal(merged.cpu(), want_noop):
+            fails.append((step, "no-op rows"))
+        # The rows some rank contributes to; a row no rank holds a key of has no combine to speak of.
+        live = ~noops.all(0)
+        if not bool(live.any()):
+            fails.append((step, "no row with a contribution"))
+        first, second = (c.view_as(expected)[live] for c in combined)
+        if not torch.allclose(first.float(), expected[live].float(), atol=0.02, rtol=0.02):
+            fails.append((step, "the combine over the merge's no-op rows is not the reference"))
+        if not torch.equal(first, second):
+            fails.append((step, "the combines over the merge's and the computed no-op rows differ"))
         if fp4:
             # The logits of the engine's FP4 op, which the all-gather path scores with, on the same inputs.
             # `torch.ops` is a module subclass cloudpickle cannot pickle with this module's functions; reach it
@@ -352,7 +467,7 @@ def _rank_step(
                 fails.append((step, "logits differ from the engine's FP4 paged logits"))
             if not torch.equal(scored.cpu(), local_logits[rank][columns.cpu()]):
                 fails.append((step, "logits differ from the exact values"))
-    return dict(rank=rank, fails=fails)
+    return dict(rank=rank, fails=fails, kinds=sorted(kinds))
 
 
 @pytest.mark.gpu4
@@ -378,6 +493,26 @@ def test_key_shard_top_k_over_fp4_index_keys(mpi_pool_executor, next_n, lens):
     )
     for r in results:
         assert not r["fails"], r
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+@pytest.mark.parametrize("next_n", [1, 5])
+def test_key_shard_top_k_with_a_rank_that_keeps_nothing(mpi_pool_executor, next_n):
+    """Rank 2 holds a quarter of the longest request's keys, and every other rank's keys of it score higher: the
+    rows of that request keep nothing on rank 2. With the requests it holds no key of and the one it keeps keys
+    of, its step has every kind of row of the Helix combine, and the merge's no-op rows are the combine's on every
+    rank."""
+    results = run_per_rank(
+        mpi_pool_executor, _rank_step, _LENS, next_n, 3000 + next_n, False, False, 2, world=WORLD
+    )
+    for r in results:
+        assert not r["fails"], r
+    # (no local KV within the row's bound, nothing kept)
+    starved = next(r for r in results if r["rank"] == 2)
+    assert {(False, False), (False, True), (True, True)} <= {tuple(k) for k in starved["kinds"]}, (
+        starved
+    )
 
 
 def _rank_step_counting_kernels(lens: tuple, next_n: int, seed: int, fp4: bool = False) -> dict:
