@@ -185,7 +185,11 @@ target launches what it did, and keeps no reordered weights, until the switch ab
 quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection (`ops/gemm/mxfp8_linear`).
 Its outputs differ from the BF16 projection's. Prefill, larger steps and every other attention weight stay BF16. The
 projection's kernels for those rows compile at load; where they do not serve the weight (`TRTLLM_K31_MXFP8_LOWM=0`)
-the layer keeps no copy and its BF16 calls.
+the layer keeps no copy and its BF16 calls. On that copy, the verify's GEMM at the row counts whose few-row tactic
+keeps a shallower weight ring than the kernel's shared memory holds (6 and 12 rows of this target's weight) runs the
+tactic with the deepest ring instead, which the neighbouring row counts run already: the same outputs bit for bit.
+`TRTLLM_K31_KDA_QKVG_MXFP8_DEEP_RING` (on unless set to 0, false, no or off) is its switch: off, the verify's GEMM
+keeps the kernel's own tactic at those rows, as the one-token decode's GEMM does either way.
 
 **Opt-in: MXFP8 attention output projections.** `TRTLLM_K31_OPROJ_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs
 the `o_proj` push chain of the KDA and MLA layers, at steps without a context request of up to that many rows that
@@ -258,7 +262,7 @@ import os
 import weakref
 from collections import deque
 from dataclasses import replace
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -414,6 +418,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
     MXFP8_LOWM_MAX_M,
+    mxfp8_deep_ring_tactics,
     mxfp8_lowm_enabled,
     mxfp8_prewarm_project,
     mxfp8_project,
@@ -722,6 +727,13 @@ KDA_BFA_MULTISTREAM_MAX_ROWS = 128
 #: the bound keep the BF16 weight, which stays resident beside the copy.
 ENV_KDA_QKVG_MXFP8_MAX_ROWS = "TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS"
 
+#: On unless 0, false, no or off, and only on that MXFP8 copy: the verify's [q | k | v | g] GEMM runs the few-row
+#: kernel's tactic with the deepest weight ring at the row counts whose own tactic keeps a shallower one
+#: (``mxfp8_deep_ring_tactics``): 6 and 12 rows of this target's weight, which then run the tactic of the row counts
+#: beside them. The outputs are the same bit for bit. Off, the verify's GEMM keeps the kernel's own tactic at every
+#: row count, as the one-token decode's GEMM does either way.
+ENV_KDA_QKVG_MXFP8_DEEP_RING = "TRTLLM_K31_KDA_QKVG_MXFP8_DEEP_RING"
+
 #: Opt-in, off when unset or 0: steps without a context request of up to this many o_proj rows (at most the MXFP8
 #: push GEMM's row bound) run the attention output projection's push chain (KDA and MLA ``o_proj`` with its
 #: all-reduce) on an MXFP8 copy of the layer's o_proj weight, quantized from the BF16 checkpoint weight at load
@@ -850,6 +862,34 @@ def _k31_mxfp8_projection_copy(
         why = "the MXFP8 few-row kernels do not serve the weight"
     _k31_mxfp8_no_copy(env, max_rows, what, why)
     return None
+
+
+def _k31_kda_qkvg_deep_ring_enabled() -> bool:
+    """Whether ``ENV_KDA_QKVG_MXFP8_DEEP_RING`` is on: unless it is set to 0, false, no or off."""
+    return os.environ.get(ENV_KDA_QKVG_MXFP8_DEEP_RING, "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _k31_kda_qkvg_deep_ring_tactics(
+    weight: Optional[torch.Tensor], scale: Optional[torch.Tensor], max_rows: int
+) -> Dict[int, Any]:
+    """The few-row tactics the KDA verify's [q | k | v | g] GEMM passes on its MXFP8 copy ``(weight, scale)``, by
+    row count (``mxfp8_deep_ring_tactics``, kernels compiled); a row count without one keeps the kernel's own.
+    Empty without a copy and with ``ENV_KDA_QKVG_MXFP8_DEEP_RING`` off."""
+    if weight is None or not _k31_kda_qkvg_deep_ring_enabled():
+        return {}
+    tactics = mxfp8_deep_ring_tactics(weight, scale, max_rows)
+    if tactics:
+        logger.info_once(
+            "Kimi K3.1 KDA: [q | k | v | g] on its MXFP8 copy with the deepest weight ring at "
+            f"{', '.join(map(str, tactics))} verify rows ({ENV_KDA_QKVG_MXFP8_DEEP_RING})",
+            key=f"k31_helix8_mxfp8_{ENV_KDA_QKVG_MXFP8_DEEP_RING}",
+        )
+    return tactics
 
 
 def _k31_mxfp8_no_copy(env: str, max_rows: int, what: str, why: str) -> None:
@@ -1044,6 +1084,10 @@ class K31KDALinearAttention(nn.Module):
     _qkvg_mxfp8_max_rows: int = 0
     _qkvg_mxfp8_weight: Optional[torch.Tensor] = None
     _qkvg_mxfp8_scale: Optional[torch.Tensor] = None
+    # The few-row tactics the verify's GEMM on that copy passes, by row count (ENV_KDA_QKVG_MXFP8_DEEP_RING): none
+    # unless finalize_decode_weights builds them with the copy. This default is read only; a layer keeps a dict of
+    # its own.
+    _qkvg_mxfp8_verify_tactics = MappingProxyType({})
     # The opt-in MXFP8 copy of the o_proj weight (ENV_OPROJ_MXFP8_MAX_ROWS): None unless finalize_decode_weights
     # builds one.
     _oproj_mxfp8_max_rows: int = 0
@@ -1124,6 +1168,8 @@ class K31KDALinearAttention(nn.Module):
         self._qkvg_mxfp8_max_rows = _mxfp8_switch_rows(ENV_KDA_QKVG_MXFP8_MAX_ROWS)
         self._qkvg_mxfp8_weight: Optional[torch.Tensor] = None
         self._qkvg_mxfp8_scale: Optional[torch.Tensor] = None
+        # The few-row tactics the verify's GEMM on that copy passes, by row count; built with the copy.
+        self._qkvg_mxfp8_verify_tactics: Dict[int, Any] = {}
         # The opt-in MXFP8 copy of the o_proj weight for its push chain, built by finalize_decode_weights when
         # the row bound (read once, here) is above 0.
         self._oproj_mxfp8_max_rows = _mxfp8_switch_rows(ENV_OPROJ_MXFP8_MAX_ROWS)
@@ -1189,6 +1235,9 @@ class K31KDALinearAttention(nn.Module):
                 "KDA: [q | k | v | g]",
                 "decode / verify",
             ) or (None, None)
+            self._qkvg_mxfp8_verify_tactics = _k31_kda_qkvg_deep_ring_tactics(
+                self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale, self._qkvg_mxfp8_max_rows
+            )
             self._oproj_mxfp8 = _k31_oproj_mxfp8_copy(
                 self.o_proj.weight, self._o_allreduce, self._oproj_mxfp8_max_rows, "KDA"
             )
@@ -1602,12 +1651,17 @@ class K31KDALinearAttention(nn.Module):
 
     def _verify_qkvg(self, x: torch.Tensor) -> torch.Tensor:
         """The verify's [q | k | v | g] GEMM over ``x`` [B, T, hidden]: on the layout's low-M plan, or on the opt-in
-        MXFP8 copy of the weight up to its row bound."""
-        if (
-            self._qkvg_mxfp8_weight is not None
-            and x.numel() // x.shape[-1] <= self._qkvg_mxfp8_max_rows
-        ):
-            return mxfp8_project(x, self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale)
+        MXFP8 copy of the weight up to its row bound, there with the few-row tactic the layer keeps for the row count
+        (``_qkvg_mxfp8_verify_tactics``), else the kernel's own."""
+        if self._qkvg_mxfp8_weight is not None:
+            rows = x.numel() // x.shape[-1]
+            if rows <= self._qkvg_mxfp8_max_rows:
+                return mxfp8_project(
+                    x,
+                    self._qkvg_mxfp8_weight,
+                    self._qkvg_mxfp8_scale,
+                    tactic=self._qkvg_mxfp8_verify_tactics.get(rows),
+                )
         return k31_planned_projection(x, self._qkvg_proj_weight, self._k31_low_m_plan, True)
 
     def _kda_core__project_gate_inputs(self, x: torch.Tensor):
