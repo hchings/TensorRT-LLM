@@ -2062,6 +2062,29 @@ class K31MLA(nn.Module):
         padded[:, : self.num_heads_tp].copy_(q_pe)
         return padded
 
+    def _q_pe_in_fused_q(
+        self, fused_q: torch.Tensor, q_pe: torch.Tensor, quant_q: torch.Tensor
+    ) -> torch.Tensor:
+        """The padded ``q_pe`` of the query chain beside the indexer, for a query ``fused_q`` of ``_new_fused_q``
+        and the FP8 query ``quant_q`` mla_rope_generation writes (``_rope_generation_buffers``).
+
+        Over an FP8 latent pool the kernel writes the query it rotates into ``quant_q`` only, every head of it, and
+        reads no more of ``fused_q`` than its latent columns: the RoPE columns of ``fused_q`` are free (the
+        one-stream path leaves them unwritten) and their padding heads are already zero. ``q_pe`` is copied there
+        and those columns are returned: the copy alone, with no buffer for ``q_pe`` and no fill of ``quant_q``.
+
+        Over any other pool the kernel writes the rotated query into those columns, so the chain keeps the
+        one-stream path's launches: the zero fill of ``quant_q``'s padding heads and ``_padded_q_pe``.
+        """
+        if self.num_heads_attn == self.num_heads_tp:
+            return q_pe
+        if not self.mqa.has_fp8_kv_cache:
+            quant_q[:, self.num_heads_tp :].zero_()
+            return self._padded_q_pe(q_pe)
+        padded = fused_q[:, :, self.kv_lora_rank :]
+        padded[:, : self.num_heads_tp].copy_(q_pe)
+        return padded
+
     def _attention_heads_out(self, attn_out_latent: torch.Tensor) -> torch.Tensor:
         """``[seq, num_heads_tp, kv_lora_rank]`` view of the backend output (padding heads dropped); under Helix
         ``[seq, num_heads_tp_cp, kv_lora_rank]``, the combined output of this rank's heads."""
@@ -2499,7 +2522,9 @@ class K31MLA(nn.Module):
 
     def _rope_generation_buffers(self, attn_metadata, num_tokens: int, device) -> SimpleNamespace:
         """mla_rope_generation's outputs besides the query, over an FP8 latent pool: the trtllm-gen scheduler
-        buffers, the BMM scales and the FP8 query, sized as ``forward_absorption_generation`` sizes them."""
+        buffers, the BMM scales and the FP8 query, sized as ``forward_absorption_generation`` sizes them. The kernel
+        writes every head of the FP8 query, the padding heads from the zero padding heads of the query and of
+        ``q_pe``: none of it is filled here (``_q_pe_in_fused_q``)."""
         md = attn_metadata
         cu_rows = (
             max(md.num_seqs, num_tokens) + 1
@@ -2528,15 +2553,21 @@ class K31MLA(nn.Module):
         as on the one-stream path (``_attn_forward_gen``: the CP combine and the V projection, or the Helix value
         exchange). The two chains share no buffer (the indexer reads the index keys and writes the Top-K, its row
         lengths and the combine's no-op rows, all read on this stream after the join; the query chain reads the
-        latent query and appends the new latents), so these are the same kernels on the same inputs as the
-        one-stream path: the same bits. With ``ENV_MLA_Q_MXFP8_MAX_ROWS`` set, the chain's ``q_b`` of up to that
-        many rows reads the MXFP8 copy of its weight instead (``_k31_gen_q_b``).
+        latent query and appends the new latents), so the projection, the absorption, the RoPE kernel and the
+        attention get the inputs they get on the one-stream path: the same bits. With ``ENV_MLA_Q_MXFP8_MAX_ROWS``
+        set, the chain's ``q_b`` of up to that many rows reads the MXFP8 copy of its weight instead
+        (``_k31_gen_q_b``).
 
         The chain starts behind the prediction's index logits where the key-sharded merge serves the step, and with
         the prediction where it launches no such logits: a layer that shares a Top-K, a step of the all-gather merge
         (``helix_mla_predict``, ``fork_event``). The logits and ``q_b`` each take every SM: launched together they
         run one after the other, and the Top-K, the push and the merge wait for both. Behind the logits, ``q_b`` and
-        the rest of the chain run beside the launches that follow them instead."""
+        the rest of the chain run beside the launches that follow them instead.
+
+        Between ``q_b`` and the W_UK absorption the chain launches one fill and one copy, two launches fewer than the
+        one-stream path and no other bit: ``q_pe`` goes into the query's RoPE columns, whose padding heads the query's
+        own fill zeroes, and the padding heads of the FP8 query take no fill, since the kernel writes them
+        (``_q_pe_in_fused_q``)."""
         num_tokens = q.shape[0]
         md = attn_metadata
         rope = self._rope_generation_buffers(md, num_tokens, q.device)
@@ -2548,10 +2579,8 @@ class K31MLA(nn.Module):
             q_nope, q_pe = projected.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
             )
-            if self.num_heads_attn != self.num_heads_tp:
-                rope.q8[:, self.num_heads_tp :].zero_()
-            q_pe = self._padded_q_pe(q_pe)
             fused_q = self._new_fused_q(projected, num_tokens)
+            q_pe = self._q_pe_in_fused_q(fused_q, q_pe, rope.q8)
             self._bmm_bf16_out(
                 q_nope.transpose(0, 1),
                 self.k_b_proj_trans,
