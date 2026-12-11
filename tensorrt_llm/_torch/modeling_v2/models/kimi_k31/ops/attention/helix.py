@@ -65,6 +65,13 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.get_paged_mqa
     SCHEDULE_BLOCK_KV,
     get_paged_mqa_logits_metadata,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_key_shard_push_first import (
+    helix_key_shard_push_first_agreed,
+    helix_key_shard_push_first_announce,
+    helix_key_shard_push_first_max_rows,
+    helix_key_shard_push_first_step,
+    take_paged_top_k,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.indexer_topk_decode_gvr import (
     indexer_topk_decode_gvr,
 )
@@ -1074,7 +1081,9 @@ def create_helix_attention(
     RoPE calls). Its indexer takes the rotated channels and key-norm epsilon of the family DSA parameters
     (:func:`_take_family_indexer_settings`), the family DSA ops' calls (:func:`_take_family_indexer_calls`) and the
     Helix decode Top-K (:func:`_take_helix_decode_top_k`). A call of the backend takes a sparse prediction made ahead
-    of it (:func:`_take_predicted_top_k`).
+    of it (:func:`_take_predicted_top_k`). Where the deployment opts in to the push-first key-sharded Top-K
+    (``helix_key_shard_push_first.py``), a prediction also takes its rows as paged-pool indices from that launch
+    (``take_paged_top_k``); a bad value of the switch raises here.
     """
     backend = create_attention(backend_name, layer_idx, num_heads, head_dim, **kwargs)
     _install_identity_rope_table(backend)
@@ -1082,6 +1091,8 @@ def create_helix_attention(
         _take_family_indexer_settings(backend.indexer, kwargs.get("sparse_params"))
         _take_family_indexer_calls(backend.indexer)
         _take_helix_decode_top_k(backend.indexer)
+    if helix_key_shard_push_first_max_rows():
+        take_paged_top_k(backend)
     _take_predicted_top_k(backend)
     return backend
 
@@ -1320,12 +1331,14 @@ class _HelixKeyShard:
     the GVR for (``gvr_rows``, :func:`_key_shard_gvr_rows`: a step of any other size launches the radix kernel),
     and the rows the merge writes the Helix combine's no-op rows of a call into (``noop_rows``, bool, one per
     workspace row: allocated with the workspace, so outside CUDA graph capture and at one address for every
-    graph of the group)."""
+    graph of the group). ``push_first``: the push-first form the group agreed on
+    (``helix_key_shard_push_first_agreed``), None where every step keeps the pack and the merge (the default)."""
 
-    __slots__ = ("ws", "synced", "gvr_shapes", "gvr_rows", "noop_rows")
+    __slots__ = ("ws", "synced", "gvr_shapes", "gvr_rows", "noop_rows", "push_first")
 
-    def __init__(self, ws) -> None:
+    def __init__(self, ws, push_first=None) -> None:
         self.ws = ws
+        self.push_first = push_first
         self.synced: set = set()
         self.gvr_shapes: frozenset = _key_shard_gvr_shapes(ws)
         self.gvr_rows: frozenset = _key_shard_gvr_rows(ws, self.gvr_shapes)
@@ -1583,7 +1596,10 @@ def _helix_key_shard(metadata, top_k: int) -> Optional[_HelixKeyShard]:
     key = (mapping.cp_size, mapping.cp_rank, mapping.pp_rank, *size)
     shard = _KEY_SHARDS.get(key)
     if shard is None and not torch.cuda.is_current_stream_capturing():
-        shard = _HelixKeyShard(rubin_dsa_key_shard_ws(mapping.repurpose_helix_cp_to_tp(), *size))
+        # With the push-first switch set, this rank's row bound and whether it can run the form (empty otherwise).
+        announce = helix_key_shard_push_first_announce(mapping.cp_size, top_k)
+        ws = rubin_dsa_key_shard_ws(mapping.repurpose_helix_cp_to_tp(), *size, **announce)
+        shard = _HelixKeyShard(ws, helix_key_shard_push_first_agreed(ws) if announce else None)
         _KEY_SHARDS[key] = shard
         logger.info_once(
             f"Helix DSA indexer: key-sharded decode Top-K over {mapping.cp_size} CP ranks "
@@ -1630,6 +1646,11 @@ def _helix_key_shard_top_k(
     the pushes and merges pair up. The first eager step of a shape waits for every rank's push before its merge
     (``rubin_dsa_key_shard_sync``): a kernel a rank compiles on first use is then waited for there, not inside its
     peers' merge, whose wait is bounded.
+
+    Where the group agreed on the push-first form (``_HelixKeyShard.push_first``), a small generation-only step
+    whose shape the group has run before makes the push and the merge as one launch
+    (``helix_key_shard_push_first_step``): the same rows, counts and no-op rows, handed to the combine as the
+    merge's are.
     """
     next_n = metadata.helix_key_shard_next_n
     if not 0 < next_n <= max_next_n:
@@ -1681,16 +1702,29 @@ def _helix_key_shard_top_k(
         indexer_topk_decode_gvr(logits, row_lens, local, 1, ws.local_width)
     else:
         rubin_topk_decode_cute(logits, row_lens, local, ws.local_k, 1)
-    rubin_dsa_key_shard_pack(local, row_lens, ws)
-    shape = (num_gen, next_n, metadata.num_contexts)
-    if shape not in shard.synced and not torch.cuda.is_current_stream_capturing():
-        rubin_dsa_key_shard_sync(ws)
-        shard.synced.add(shape)
     counts = metadata.helix_sparse_row_lens_dest(num_gen_tokens)
     # Where one tensor bounds the rows' local KV, the merge also writes the Helix combine's no-op rows beside the
     # counts, (bound == 0) | (kept count == 0), and the call's combine takes them (``helix_combine_noop_rows``).
     zero_kv = None if counts is None else helix_gen_zero_kv_bounds(metadata, num_gen_tokens)
     noop_rows = None if zero_kv is None else shard.noop_rows[:num_gen_tokens]
+    if getattr(shard, "push_first", None) is not None and helix_key_shard_push_first_step(
+        shard,
+        indexer,
+        metadata,
+        local,
+        row_lens,
+        topk_indices_buffer[rows],
+        counts,
+        zero_kv,
+        noop_rows,
+    ):
+        # The push and the merge as one launch: a small step of a deployment that opts in.
+        return True
+    rubin_dsa_key_shard_pack(local, row_lens, ws)
+    shape = (num_gen, next_n, metadata.num_contexts)
+    if shape not in shard.synced and not torch.cuda.is_current_stream_capturing():
+        rubin_dsa_key_shard_sync(ws)
+        shard.synced.add(shape)
     rubin_dsa_key_shard_merge(
         topk_indices_buffer[rows], counts, zero_kv, noop_rows, ws, failing_only=True
     )

@@ -35,11 +35,16 @@ The caller sizes the merge workspace from the server's limits (max batch x (max 
 workspace (:class:`KeyShardWorkspace`) is built once, outside CUDA graph capture, and passed to every launch:
 the launchers keep no state of their own. The epoch and the merge counters live in its ``state``
 tensor on the device.
+
+The push-first form (:func:`key_shard_push_merge`, the last section of this file) is the pack and the merge of a
+small step as one launch: the same rows, counts and mask over the same workspace and epoch, published by a
+checksum instead of the pack's flags. A caller takes it for a step only where every rank of the group does.
 """
 
 from __future__ import annotations
 
-from typing import Any, List, NamedTuple, Optional
+import functools
+from typing import Any, List, NamedTuple, Optional, Sequence
 
 import torch
 import triton
@@ -772,4 +777,749 @@ def key_shard_merge(
         FAILING=bool(failing_only),
         num_warps=_WARPS,
         launch_pdl=True,
+    )
+
+
+########################################################
+# The push-first form: the pack and the merge of a small step as one launch
+########################################################
+
+#: Most rows of a step the push-first form serves. Each row's program waits for the same row's programs on the
+#: other ranks, so every program of a step must be resident at once on every rank: far fewer than a GPU's SMs hold.
+KEY_SHARD_PUSH_FIRST_MAX_ROWS = 64
+# Polls of the push-first kernel for its peers' rows before it gives up (counted in state[3], then a trap, as the
+# merge's flag wait ends). A poll loads the row's W check words on every thread and reduces them. The bound is
+# minutes, not the seconds of the flag wait: no host wait can sit between this kernel's push and its merge. It is
+# the largest int32, so that every bound a caller passes is an int32 and launches the same binary.
+_PUSH_FIRST_MAX_SPIN = (1 << 31) - 1
+# A row's check word: the epoch's low 16 bits over a 48-bit checksum.
+_CHECK_MASK = tl.constexpr(2**48 - 1)
+# Odd 64-bit multipliers of the checksum (the leading bits of the square roots of 2, 3 and 5, made odd).
+_KS_MIX = tl.constexpr(0x5A827999FCEF3243)
+_KS_EPOCH_MIX = tl.constexpr(0x6ED9EBA16132A9CF)
+_KS_EPOCH_SALT = tl.constexpr(0x478DDE6E5FD29F05)
+_KS_THREADS = tl.constexpr(32 * _WARPS)
+# A rank's start-up word of the push-first form carries this tag above its value.
+_PUSH_FIRST_TAG = 0x4B535046
+
+
+@triton.jit
+def _ks_mix(x):
+    """A checksum term of an int64 (a key, a boundary): the high 48 bits of an odd multiple of ``x`` folded onto
+    itself, which depend on every bit of ``x``.
+
+    A plain sum modulo 2**48 would not see a key's top 16 bits, the high bits of its score. An odd multiple of
+    ``x`` alone would see them, but the padding key (INT64_MIN) would then count 2**47: a rank stores two keys at a
+    time, and two padding keys would add up like two zeros that have not been written yet. Folded, the padding
+    key's term has 16 trailing zero bits, so no count of padding keys a row can hold adds up to a multiple of
+    2**48."""
+    return ((x ^ (x >> 31)) * _KS_MIX) >> 16
+
+
+@triton.jit
+def _ks_epoch_salt(e):
+    """A checksum term that differs for any two epochs (an odd multiple of the whole epoch, not of the 16 bits the
+    check word carries beside the checksum): a row a rank published 65536 merges earlier, which carries the same
+    16 bits, does not add up at this epoch."""
+    return e.to(tl.int64) * _KS_EPOCH_MIX + _KS_EPOCH_SALT
+
+
+@triton.jit
+def _ks_push_row(
+    row,
+    e,
+    f32_ptr,
+    LW,
+    topk_ptr,
+    rowlen_ptr,
+    keys_ptr,
+    i32_ptr,
+    check_ptr,
+    dk_ptr,
+    d32_ptr,
+    rank,
+    rows_max,
+    check_rows,
+    W: tl.constexpr,
+    L: tl.constexpr,
+    TPB: tl.constexpr,
+):
+    """Push this rank's ``L`` candidate keys of one row, in the order the local Top-K left them, and the row header
+    into every rank's receive slot, and publish the row with one plain store per rank: the epoch's low 16 bits over
+    a 48-bit checksum of the row's keys, boundary and counts (:func:`_ks_take_row` validates it).
+
+    The ranks' buffers are 16 bytes apart and ``keys_ptr`` is known to be 16-byte aligned, so a thread stores its
+    two keys at once: every store into a peer's buffer crosses the NVLink fabric on its own. The other ranks use a
+    rank's candidates as a set (the threshold key, the certificate, the checksum), so their order does not matter.
+    """
+    slot = (e & 1).to(tl.int64)
+    n = tl.load(rowlen_ptr + row)
+    src = f32_ptr + row * LW
+    j = tl.arange(0, L)
+    idx = tl.load(topk_ptr + row * L + j)
+    valid = idx >= 0
+    safe = tl.where(valid, idx, 0)
+    score = tl.load(src + safe.to(tl.int64), mask=valid, other=0.0)
+    gidx = ((safe // TPB) * W + rank) * TPB + (safe % TPB)
+    key = tl.where(valid, _order_key(score, gidx), _INT64_MIN)
+    sent = tl.sum(valid.to(tl.int32), axis=0)
+    # Smallest sent key: a rank whose every sent key is selected may hold more of the global Top-K.
+    boundary = tl.min(tl.where(valid, key, 9223372036854775807), axis=0)
+    rw = rows_max * W
+    cell = slot * rw + row * W + rank
+    recv = keys_ptr + slot * rw * L + (row * W + rank) * L
+    for p in tl.static_range(W):
+        dkp = tl.multiple_of(tl.load(dk_ptr + p), 2)
+        tl.store(recv + dkp + j, key)
+    wv = tl.arange(0, W)
+    dk = tl.load(dk_ptr + wv)
+    d32 = tl.load(d32_ptr + wv)
+    tl.store(keys_ptr + 2 * rw * L + cell + dk, tl.zeros([W], tl.int64) + boundary)
+    tl.store(i32_ptr + cell + d32, tl.zeros([W], tl.int32) + sent)
+    tl.store(i32_ptr + 2 * rw + cell + d32, tl.zeros([W], tl.int32) + n)
+    total = (
+        tl.sum(_ks_mix(key), axis=0)
+        + _ks_mix(boundary)
+        + (sent.to(tl.int64) << 20)
+        + n.to(tl.int64)
+        + _ks_epoch_salt(e)
+    ) & _CHECK_MASK
+    word = ((e & 0xFFFF).to(tl.int64) << 48) | total
+    check = slot * (check_rows * W) + row * W + rank
+    tl.store(check_ptr + check + dk, tl.zeros([W], tl.int64) + word)
+
+
+@triton.jit
+def _ks_take_row(
+    keys_ptr,
+    i32_ptr,
+    check_ptr,
+    state_ptr,
+    slot,
+    row,
+    rw,
+    check_rows,
+    e,
+    max_spin,
+    W: tl.constexpr,
+    L: tl.constexpr,
+):
+    """``(sent, count, boundary, keys)`` of a row's receive cells once every rank's push of epoch ``e`` is complete:
+    the ``W`` check words carry the epoch and what was loaded adds up to their checksums (a store still on its way
+    shows as a mismatch, and the row is loaded again). After ``max_spin`` polls the timeout is counted in
+    ``state[3]`` and the program traps, as the merge's flag wait does.
+
+    Every decision of the loop is one reduction over the whole CTA. A ``W``-wide tensor is replicated in every
+    warp, and while a peer's stores are arriving two warps can load different values of the same word; conditions
+    derived per warp would then send the warps down different branches, around the CTA-wide reductions of the keys.
+    The loop therefore polls through one lane per thread (``W`` words, each read by several threads): the epoch
+    must hold in every lane, and the checksum is taken from the first ``W`` lanes and from the keys, which no warp
+    shares. The ``W``-wide fields are read once the row is complete and no longer changes.
+    """
+    wv = tl.arange(0, W)
+    cell = slot * rw + row * W + wv
+    lanes = tl.arange(0, _KS_THREADS)
+    first = lanes < W
+    cell_t = slot * rw + row * W + lanes % W
+    check_t = slot * (check_rows * W) + row * W + lanes % W
+    c = tl.arange(0, W * L)
+    want = (e & 0xFFFF).to(tl.int64)
+    flat = tl.zeros([W * L], tl.int64)
+    done = tl.zeros([], tl.int32)
+    n = tl.zeros([], tl.int64)
+    while (done == 0) & (n < max_spin):
+        word = tl.load(check_ptr + check_t, volatile=True)
+        if tl.sum((((word >> 48) & 0xFFFF) != want).to(tl.int32), axis=0) == 0:
+            sent_t = tl.load(i32_ptr + cell_t, volatile=True)
+            cnt_t = tl.load(i32_ptr + 2 * rw + cell_t, volatile=True)
+            boundary_t = tl.load(keys_ptr + 2 * rw * L + cell_t, volatile=True)
+            # Volatile like the others: a retry must read the memory again, not reuse the first load.
+            flat = tl.load(keys_ptr + slot * rw * L + row * W * L + c, volatile=True)
+            total = (
+                tl.sum(_ks_mix(flat), axis=0)
+                + tl.sum(tl.where(first, _ks_mix(boundary_t), 0), axis=0)
+                + (tl.sum(tl.where(first, sent_t, 0), axis=0).to(tl.int64) << 20)
+                + tl.sum(tl.where(first, cnt_t, 0), axis=0).to(tl.int64)
+                + W * _ks_epoch_salt(e)
+            ) & _CHECK_MASK
+            if total == (tl.sum(tl.where(first, word & _CHECK_MASK, 0), axis=0) & _CHECK_MASK):
+                done = tl.zeros([], tl.int32) + 1
+        n += 1
+    if done == 0:
+        tl.atomic_add(state_ptr + 3, 1)
+        tl.inline_asm_elementwise("trap;", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
+    sent = tl.load(i32_ptr + cell, volatile=True)
+    cnt = tl.load(i32_ptr + 2 * rw + cell, volatile=True)
+    boundary = tl.load(keys_ptr + 2 * rw * L + cell, volatile=True)
+    return sent, cnt, boundary, flat
+
+
+@triton.jit
+def _ks_pool_index(
+    local,
+    sel,
+    row,
+    req_ptr,
+    bt_ptr,
+    bt_stride,
+    bt_cols,
+    page_stride,
+    layer_base,
+    TPB: tl.constexpr,
+):
+    """Paged-pool indices of the selected local token indices ``local`` (int64) of one row.
+
+    The integers ``convert_req_index_to_global`` gives for an MLA pool: page ``local // TPB`` of the row's request
+    in the page table (``bt_cols`` pages wide), times ``page_stride``, plus ``layer_base + local % TPB``; ``-1``
+    for a page past the table or one the table does not hold. The table is read for selected entries only.
+    """
+    req = tl.load(req_ptr + row).to(tl.int64)
+    page_idx = local // TPB
+    in_table = sel & (page_idx < bt_cols)
+    page = tl.load(bt_ptr + req * bt_stride + page_idx, mask=in_table, other=-1).to(tl.int64)
+    return tl.where(page >= 0, page * page_stride + layer_base + local % TPB, -1)
+
+
+@triton.jit
+def _ks_reselect_own(
+    row,
+    n,
+    thr,
+    f32_ptr,
+    LW,
+    rank,
+    orow,
+    req_ptr,
+    bt_ptr,
+    bt_stride,
+    bt_cols,
+    page_stride,
+    layer_base,
+    W: tl.constexpr,
+    TPB: tl.constexpr,
+    CH: tl.constexpr,
+    PAGED: tl.constexpr,
+):
+    """Write this rank's keys of one row at or above ``thr``, read from its ``n`` local scores, to ``orow``:
+    ascending local token indices, or with ``PAGED`` their paged-pool indices. Returns their count. This rank's
+    part of the merge's exact re-selection."""
+    off = tl.zeros([], tl.int32)
+    row_scores = f32_ptr + row * LW
+    for c0 in range(0, n, CH):
+        cc = c0 + tl.arange(0, CH)
+        m = cc < n
+        s = tl.load(row_scores + cc, mask=m, other=0.0, cache_modifier=".cv")
+        g = ((cc // TPB) * W + rank) * TPB + (cc % TPB)
+        sel = m & (_order_key(s, g) >= thr)
+        pos = off + tl.cumsum(sel.to(tl.int32), axis=0) - 1
+        own = cc.to(tl.int64)
+        if PAGED:
+            own = _ks_pool_index(
+                own, sel, row, req_ptr, bt_ptr, bt_stride, bt_cols, page_stride, layer_base, TPB
+            )
+        tl.store(orow + pos, own.to(tl.int32), mask=sel)
+        off += tl.sum(sel.to(tl.int32), axis=0)
+    return off
+
+
+# One binary per constexpr set and argument types: a rank that compiled another specialization inside a step
+# would hold its peers' programs, which wait for its keys, for the length of that compilation. ``keys_ptr`` is
+# specialized on its alignment: the workspace is 32-byte aligned, and the kernel needs to know it to store two keys
+# at a time.
+@triton.jit(
+    do_not_specialize=[
+        "out_stride",
+        "num_rows",
+        "rows_max",
+        "check_rows",
+        "LW",
+        "max_spin",
+        "rank",
+        "bt_stride",
+        "bt_cols",
+        "page_stride",
+        "layer_base",
+    ],
+    do_not_specialize_on_alignment=[
+        "f32_ptr",
+        "topk_ptr",
+        "rowlen_ptr",
+        "i32_ptr",
+        "check_ptr",
+        "dk_ptr",
+        "d32_ptr",
+        "out_ptr",
+        "state_ptr",
+        "count_ptr",
+        "bounds_ptr",
+        "mask_ptr",
+        "req_ptr",
+        "bt_ptr",
+    ],
+)
+def _ks_push_merge_kernel(
+    f32_ptr,
+    topk_ptr,
+    rowlen_ptr,
+    keys_ptr,
+    i32_ptr,
+    check_ptr,
+    dk_ptr,
+    d32_ptr,
+    out_ptr,
+    out_stride,
+    state_ptr,
+    num_rows,
+    rows_max,
+    check_rows,
+    LW,
+    max_spin,
+    rank,
+    count_ptr,
+    bounds_ptr,
+    mask_ptr,
+    req_ptr,
+    bt_ptr,
+    bt_stride,
+    bt_cols,
+    page_stride,
+    layer_base,
+    W: tl.constexpr,
+    K: tl.constexpr,
+    L: tl.constexpr,
+    TPB: tl.constexpr,
+    CH: tl.constexpr,
+    MASK: tl.constexpr,
+    PAGED: tl.constexpr,
+    FAILING: tl.constexpr,
+):
+    """The pack and the merge of a row in one program, with the push first: the rows, counts and mask of
+    ``_ks_pack_kernel`` followed by ``_ks_merge_kernel``.
+
+    Every rank waits for every rank's keys, so the time from the launch to a rank's push is on the path of the
+    whole group, and what a rank does between its push and the arrival of the last keys is not. So:
+      1. push the candidates in the order the local Top-K left them, two keys per store, then the row's header
+         and check word (:func:`_ks_push_row`);
+      2. while they travel: sort this rank's candidates by position, map them to paged-pool indices (``PAGED``)
+         and write the ``-1`` of the output row past the ``L`` entries its winners can take;
+      3. take the row (:func:`_ks_take_row`), select the threshold key, and write this rank's candidates at or
+         above it, which are already in output order.
+    A row whose certificate fails is re-selected as in ``_ks_merge_row`` (``FAILING`` included), this rank's
+    winners coming from its local scores where its own certificate failed and from its sorted candidates otherwise.
+    ``MASK`` is the merge's. Every program of the grid must be resident at once on every rank
+    (``KEY_SHARD_PUSH_FIRST_MAX_ROWS``). Launched without PDL: the kernel waits for its peers itself.
+
+    Ported from the kernel of the same name on this repository's ``feat/kimi-k3.1-pro`` branch
+    (``tensorrt_llm/_torch/attention/backends/sparse/dsa/key_shard.py``). Design credit, as that kernel gives it:
+    pushing ahead of the local work and storing two words per 16-byte store follow the Top-K exchange of vLLM's
+    Kimi K3.1 sparse attention (``topk_exchange.py``, Apache-2.0).
+    """
+    row = tl.program_id(0).to(tl.int64)
+    e = tl.load(state_ptr) + 1
+    _ks_push_row(
+        row,
+        e,
+        f32_ptr,
+        LW,
+        topk_ptr,
+        rowlen_ptr,
+        keys_ptr,
+        i32_ptr,
+        check_ptr,
+        dk_ptr,
+        d32_ptr,
+        rank,
+        rows_max,
+        check_rows,
+        W,
+        L,
+        TPB,
+    )
+
+    # This rank's candidates in output order (ascending positions, the padding last), with their keys again: the
+    # scores are in this rank's workspace and do not change before its next call.
+    slot = (e & 1).to(tl.int64)
+    rw = rows_max * W
+    n = tl.load(rowlen_ptr + row)
+    src = f32_ptr + row * LW
+    j = tl.arange(0, L)
+    idx = tl.load(topk_ptr + row * L + j)
+    idx_s = tl.sort(tl.where(idx >= 0, idx, 2147483647))
+    valid_s = idx_s != 2147483647
+    safe_s = tl.where(valid_s, idx_s, 0)
+    score_s = tl.load(src + safe_s.to(tl.int64), mask=valid_s, other=0.0)
+    gidx_s = ((safe_s // TPB) * W + rank) * TPB + (safe_s % TPB)
+    own = tl.where(valid_s, _order_key(score_s, gidx_s), _INT64_MIN)
+    g = safe_s.to(tl.int64)
+    if PAGED:
+        g = _ks_pool_index(
+            g, valid_s, row, req_ptr, bt_ptr, bt_stride, bt_cols, page_stride, layer_base, TPB
+        )
+    orow = out_ptr + row * out_stride
+    kk = tl.arange(0, K)
+    tl.store(orow + kk, tl.full([K], -1, tl.int32), mask=kk >= L)
+    # The exact re-selection may write winners past L: after these stores.
+    tl.debug_barrier()
+
+    sent, cnt, boundary, flat = _ks_take_row(
+        keys_ptr, i32_ptr, check_ptr, state_ptr, slot, row, rw, check_rows, e, max_spin, W, L
+    )
+    valid = flat > _INT64_MIN
+    if tl.sum(sent, axis=0) >= K:
+        thr = _kth_largest(flat, valid, K)
+    else:
+        thr = tl.full([], _INT64_MIN_PLUS1, tl.int64)
+    # Scores only (not the index bits), as the merge certifies a row.
+    fail_v = (cnt > sent) & ((boundary >> 32) >= (thr >> 32))
+    if tl.sum(fail_v.to(tl.int32), axis=0) > 0:
+        # Re-select exactly (rare): byte-wise radix select streaming local scores.
+        tl.atomic_add(state_ptr + 2, 1)
+        wv = tl.arange(0, W)
+        # The ranks whose certificate failed, one bit each; all of them unless FAILING.
+        if FAILING:
+            fbits = tl.sum(tl.where(fail_v, 1 << wv, 0), axis=0)
+        else:
+            fbits = tl.zeros([], tl.int32) + ((1 << W) - 1)
+        if fbits != (1 << W) - 1:
+            # From the failing ranks' local scores and the other ranks' candidates (FAILING).
+            seg = tl.arange(0, W * L) // L
+            keep = valid & (((fbits >> seg) & 1) == 0)
+            total_c = tl.sum(keep.to(tl.int32), axis=0) + tl.sum(tl.where(fail_v, cnt, 0), axis=0)
+            thr_c = _ks_exact_threshold_failing(
+                i32_ptr,
+                f32_ptr,
+                d32_ptr,
+                row,
+                slot,
+                rw,
+                LW,
+                flat,
+                keep,
+                fbits,
+                total_c,
+                W,
+                K,
+                TPB,
+                CH,
+            )
+            if ((fbits >> rank) & 1) != 0:
+                # This rank's certificate failed: its winners from its own local scores, in column order.
+                nsel_c = _ks_reselect_own(
+                    row,
+                    n,
+                    thr_c,
+                    f32_ptr,
+                    LW,
+                    rank,
+                    orow,
+                    req_ptr,
+                    bt_ptr,
+                    bt_stride,
+                    bt_cols,
+                    page_stride,
+                    layer_base,
+                    W,
+                    TPB,
+                    CH,
+                    PAGED,
+                )
+            else:
+                # Its certificate holds: its winners are among its candidates, in ascending local position.
+                sel_c = valid_s & (own >= thr_c)
+                pos_c = tl.cumsum(sel_c.to(tl.int32), axis=0) - 1
+                tl.store(orow + pos_c, g.to(tl.int32), mask=sel_c)
+                nsel_c = tl.sum(sel_c.to(tl.int32), axis=0)
+            tl.store(orow + kk, tl.full([K], -1, tl.int32), mask=kk >= nsel_c)
+            tl.store(count_ptr + row, nsel_c)
+            if MASK:
+                tl.store(mask_ptr + row, (tl.load(bounds_ptr + row) == 0) | (nsel_c == 0))
+        else:
+            # From every rank's local scores.
+            thr_all = _ks_exact_threshold(
+                i32_ptr, f32_ptr, d32_ptr, row, slot, rw, LW, tl.sum(cnt, axis=0), W, K, TPB, CH
+            )
+            nsel_f = _ks_reselect_own(
+                row,
+                n,
+                thr_all,
+                f32_ptr,
+                LW,
+                rank,
+                orow,
+                req_ptr,
+                bt_ptr,
+                bt_stride,
+                bt_cols,
+                page_stride,
+                layer_base,
+                W,
+                TPB,
+                CH,
+                PAGED,
+            )
+            tl.store(orow + kk, tl.full([K], -1, tl.int32), mask=kk >= nsel_f)
+            tl.store(count_ptr + row, nsel_f)
+            if MASK:
+                tl.store(mask_ptr + row, (tl.load(bounds_ptr + row) == 0) | (nsel_f == 0))
+    else:
+        sel = valid_s & (own >= thr)
+        pos = tl.cumsum(sel.to(tl.int32), axis=0) - 1
+        tl.store(orow + pos, g.to(tl.int32), mask=sel)
+        nsel = tl.sum(sel.to(tl.int32), axis=0)
+        tl.store(orow + j, tl.full([L], -1, tl.int32), mask=j >= nsel)
+        tl.store(count_ptr + row, nsel)
+        if MASK:
+            tl.store(mask_ptr + row, (tl.load(bounds_ptr + row) == 0) | (nsel == 0))
+    _ks_advance_epoch(state_ptr, e, num_rows)
+
+
+class KeyShardPushFirst(NamedTuple):
+    """The push-first form's part of a merge workspace (:func:`key_shard_push_first`).
+
+    It lies behind the base layout in every rank's buffer (identical on every rank), 16-byte aligned:
+      int64 check[2][rows][W]   each rank's check word of a row: the epoch's low 16 bits over a 48-bit checksum
+      int64 word                this rank's start-up word (:func:`key_shard_push_first_announce`)
+    """
+
+    rows: int  # rows of the check area: the largest step the form serves over this workspace
+    check: torch.Tensor  # int64 check words
+    max_spin: int
+
+
+def _push_first_offset(
+    rows_max: int, top_k: int, world: int, local_k: int, local_width: int
+) -> int:
+    """Byte offset of the push-first part in a rank's buffer."""
+    return -(-key_shard_bytes_needed(rows_max, top_k, world, local_k, local_width) // 16) * 16
+
+
+def key_shard_push_first_bytes_needed(
+    rows_max: int, top_k: int, world: int, local_k: int, local_width: int
+) -> int:
+    """Bytes of one rank's workspace buffer that also holds the push-first part
+    (:func:`key_shard_bytes_needed` and that part behind it)."""
+    rows = min(rows_max, KEY_SHARD_PUSH_FIRST_MAX_ROWS)
+    offset = _push_first_offset(rows_max, top_k, world, local_k, local_width)
+    return offset + 8 * 2 * rows * world + 8
+
+
+def _push_first_word(buffer: torch.Tensor, offset: int) -> torch.Tensor:
+    """The int64 start-up word of a rank's ``buffer`` (uint8, 8-byte aligned), behind its check words."""
+    return buffer[offset : offset + 8].view(torch.int64)
+
+
+def _push_first_fits(
+    buffers: Sequence[torch.Tensor],
+    rank: int,
+    rows_max: int,
+    top_k: int,
+    local_k: int,
+    local_width: int,
+) -> bool:
+    """Whether rank ``rank``'s view of a workspace over ``buffers`` can take the push-first form: its buffer has
+    room behind the base layout, a row has at least as many keys as the kernel has threads (the kernel takes a row
+    with reductions over the whole program, so no key may be a value every warp holds a copy of), and the ranks'
+    buffers are 16 bytes apart (the kernel stores two keys at a time into every rank's buffer)."""
+    world = len(buffers)
+    mine = buffers[rank]
+    base = mine.data_ptr()
+    need = key_shard_push_first_bytes_needed(rows_max, top_k, world, local_k, local_width)
+    return bool(
+        mine.numel() * mine.element_size() >= need
+        and world * local_k >= 32 * _WARPS
+        and local_k % 2 == 0
+        and all((b.data_ptr() - base) % 16 == 0 for b in buffers)
+    )
+
+
+def key_shard_push_first_announce(
+    buffers: Sequence[torch.Tensor],
+    rank: int,
+    rows: int,
+    ready: bool,
+    rows_max: int,
+    top_k: int,
+    local_k: int,
+    local_width: int,
+) -> bool:
+    """Write rank ``rank``'s start-up word of the push-first form into its own buffer of ``buffers``: the
+    deployment's row bound ``rows`` (1 to ``KEY_SHARD_PUSH_FIRST_MAX_ROWS``) and whether this rank can run the
+    form (``ready``, and the workspace takes it: :func:`_push_first_fits`).
+
+    The ranks of a group write their words ahead of a point they pass together (the workspace builder's), and
+    read every rank's after it (:func:`key_shard_push_first_announced`). False, with nothing written, where the
+    buffer has no room for the push-first part: the ranks allocate the same bytes with and without the form, so a
+    rank that does not take part is not affected, and its word reads as absent.
+    """
+    assert 0 < rows <= KEY_SHARD_PUSH_FIRST_MAX_ROWS
+    mine = buffers[rank]
+    need = key_shard_push_first_bytes_needed(rows_max, top_k, len(buffers), local_k, local_width)
+    if mine.numel() * mine.element_size() < need:
+        return False
+    ready = bool(ready) and _push_first_fits(buffers, rank, rows_max, top_k, local_k, local_width)
+    _push_first_word(mine, need - 8).fill_((_PUSH_FIRST_TAG << 32) | (rows << 1) | int(ready))
+    return True
+
+
+def key_shard_push_first_announced(ws: KeyShardWorkspace) -> Optional[List[Optional[tuple]]]:
+    """Every rank's start-up word of the push-first form over ``ws``, in rank order: ``(rows, ready)`` as the rank
+    announced them (:func:`key_shard_push_first_announce`), None for a rank that announced nothing. None where
+    the workspace has no room for the push-first part."""
+    need = key_shard_push_first_bytes_needed(
+        ws.rows_max, ws.top_k, ws.world, ws.local_k, ws.local_width
+    )
+    mine = ws.buffers[ws.rank]
+    if mine.numel() * mine.element_size() < need:
+        return None
+    announced = []
+    for buffer in ws.buffers:
+        word = int(_push_first_word(buffer, need - 8).item())
+        if word >> 32 != _PUSH_FIRST_TAG:
+            announced.append(None)
+        else:
+            announced.append(((word & 0xFFFFFFFF) >> 1, bool(word & 1)))
+    return announced
+
+
+def key_shard_push_first(
+    ws: KeyShardWorkspace, max_spin: int = _PUSH_FIRST_MAX_SPIN
+) -> Optional[KeyShardPushFirst]:
+    """The push-first part of ``ws``, or None where this rank's view of the workspace cannot take the form
+    (:func:`_push_first_fits`; a rank it does not fit announces itself not ready)."""
+    if not _push_first_fits(ws.buffers, ws.rank, ws.rows_max, ws.top_k, ws.local_k, ws.local_width):
+        return None
+    mine = ws.buffers[ws.rank]
+    rows = min(ws.rows_max, KEY_SHARD_PUSH_FIRST_MAX_ROWS)
+    offset = _push_first_offset(ws.rows_max, ws.top_k, ws.world, ws.local_k, ws.local_width)
+    byte_off = mine.storage_offset() * mine.element_size() + offset
+    check = torch.empty(0, dtype=torch.int64, device=mine.device).set_(
+        mine.untyped_storage(), byte_off // 8, (2 * rows * ws.world,)
+    )
+    return KeyShardPushFirst(rows=rows, check=check, max_spin=max_spin)
+
+
+def key_shard_push_merge(
+    ws: KeyShardWorkspace,
+    push: KeyShardPushFirst,
+    local_topk: torch.Tensor,
+    row_lens: torch.Tensor,
+    out: torch.Tensor,
+    counts: Optional[torch.Tensor] = None,
+    bounds: Optional[torch.Tensor] = None,
+    mask_out: Optional[torch.Tensor] = None,
+    paged: Optional[tuple] = None,
+    failing_only: bool = False,
+    compile_only: bool = False,
+) -> None:
+    """:func:`key_shard_pack` followed by :func:`key_shard_merge` as one launch, for a step of at most
+    ``push.rows`` rows: the same ``out`` rows, ``counts`` and ``mask_out``.
+
+    Every rank of the group makes this call for the step (a rank's kernel waits for every rank's push), and the
+    step's programs must all be resident at once, which bounds its rows. ``paged`` = ``(req_idx, block_table,
+    page_stride, layer_base)``: write the kept entries as paged-pool indices instead of local token indices, the
+    integers ``convert_req_index_to_global`` gives for these rows (``req_idx`` [rows] int32 request of each row,
+    ``block_table`` [requests, pages] int32, index = page * ``page_stride`` + ``layer_base`` + token in page; -1
+    for a page the table does not hold). ``compile_only``: compile the launch's kernel and launch nothing
+    (:func:`key_shard_push_first_compile`).
+    """
+    rows = out.shape[0]
+    if mask_out is not None:
+        assert bounds is not None and bounds.dim() == 1 and bounds.is_contiguous()
+        assert bounds.dtype in (torch.int32, torch.int64) and bounds.shape[0] >= rows
+        assert (
+            mask_out.dtype == torch.bool and mask_out.is_contiguous() and mask_out.shape[0] >= rows
+        )
+    if counts is None:
+        counts = ws.counts
+    if rows == 0:
+        return
+    assert rows <= push.rows and rows <= ws.rows_max and local_topk.shape[0] == rows
+    assert local_topk.shape[1] == ws.local_k and local_topk.is_contiguous()
+    assert row_lens.dtype == torch.int32 and row_lens.shape[0] >= rows
+    assert out.stride(1) == 1 and out.shape[1] == ws.top_k
+    assert counts.dtype == torch.int32 and counts.is_contiguous() and counts.shape[0] >= rows
+    req_idx, block_table, page_stride, layer_base = paged or (ws.state, ws.state, 0, 0)
+    if paged is not None:
+        assert req_idx.dtype == torch.int32 and req_idx.is_contiguous()
+        assert req_idx.shape[0] >= rows
+        assert block_table.dtype == torch.int32 and block_table.dim() == 2
+        assert block_table.stride(1) == 1
+    kernel = _ks_push_merge_kernel
+    launch = functools.partial(kernel.warmup, grid=(rows,)) if compile_only else kernel[(rows,)]
+    launch(
+        ws.scores,
+        local_topk,
+        row_lens,
+        ws.keys,
+        ws.i32,
+        push.check,
+        ws.dk,
+        ws.d32,
+        out,
+        out.stride(0),
+        ws.state,
+        rows,
+        ws.rows_max,
+        push.rows,
+        ws.local_width,
+        push.max_spin,
+        ws.rank,
+        counts,
+        bounds if mask_out is not None else ws.state,
+        mask_out if mask_out is not None else ws.state,
+        req_idx,
+        block_table,
+        block_table.stride(0) if paged is not None else 0,
+        block_table.shape[1] if paged is not None else 0,
+        page_stride,
+        layer_base,
+        W=ws.world,
+        K=ws.top_k,
+        L=ws.local_k,
+        TPB=KEY_SHARD_TOKENS_PER_BLOCK,
+        CH=_FALLBACK_CHUNK,
+        MASK=mask_out is not None,
+        PAGED=paged is not None,
+        FAILING=bool(failing_only),
+        num_warps=_WARPS,
+    )
+
+
+def key_shard_push_first_compile(
+    world: int,
+    top_k: int,
+    local_k: Optional[int] = None,
+    paged: bool = False,
+    bounds_dtype: Optional[torch.dtype] = None,
+    failing_only: bool = False,
+) -> None:
+    """Compile the kernel of a :func:`key_shard_push_merge` launch ahead of the first step that makes it, and
+    launch nothing: for a group of ``world`` ranks and a Top-``top_k``, with the launch's options (``paged``, a
+    mask over ``bounds_dtype`` bounds, ``failing_only``).
+
+    The kernel compiles by its constants and its arguments' types, not by their values, sizes or addresses, so a
+    stand-in workspace of one row gives the binary every workspace of the group launches.
+    """
+    local_k = local_k or key_shard_local_k()
+    need = key_shard_push_first_bytes_needed(1, top_k, world, local_k, 256)
+    base = torch.zeros(world, -(-need // 64) * 64, dtype=torch.uint8)
+    buffers = [base[r] for r in range(world)]
+    ws = key_shard_workspace(buffers, 0, 1, top_k, 256, local_k)
+    push = key_shard_push_first(ws)
+    assert push is not None, (
+        "the group's rows hold fewer keys than the push-first kernel has threads"
+    )
+    ints = torch.zeros(1, dtype=torch.int32)
+    key_shard_push_merge(
+        ws,
+        push,
+        ws.local_topk,
+        ints,
+        torch.zeros(1, top_k, dtype=torch.int32),
+        ints,
+        None if bounds_dtype is None else torch.zeros(1, dtype=bounds_dtype),
+        None if bounds_dtype is None else torch.zeros(1, dtype=torch.bool),
+        (ints, torch.zeros(1, 1, dtype=torch.int32), 0, 0) if paged else None,
+        failing_only,
+        compile_only=True,
     )
