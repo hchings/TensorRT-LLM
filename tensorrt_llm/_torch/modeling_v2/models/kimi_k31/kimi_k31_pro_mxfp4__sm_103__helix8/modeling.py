@@ -55,12 +55,19 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
   projection with a multicast all-gather); above the front's rows the one-launch MoE head (`ops/moe/moe_head_gemm`)
   or the head sharded over the TP group (`ops/moe/moe_head_shard`), the CuTe DSL W4A8 grouped GEMMs
   (`ops/moe/w4a8_moe_cute`), and stream priorities that keep the routed critical path ahead of the shared expert;
+* MLA decode: the query chain beside the indexer. A generation step of up to 384 rows leaves the `q_b` projection to
+  the attention op (`DeferredQB`), which runs it with the W_UK absorption and the generation RoPE on the auxiliary
+  stream while the calling stream predicts the step's Top-K (`helix_mla_predict`: the indexer logits, this rank's
+  Top-K and the CP merge); the attention call takes that prediction, and the CP combine or the value exchange
+  follows as on one stream;
 * the eager forward on one large chunk of the interpreter's data stack (`run_on_large_datastack_chunk`).
 
 **What it runs from the general target:**
 * MLA: `K31MLARuntime` over `K31GatedMLA`, which attends through the engine's DSA attention backend
   (`create_helix_attention`) with the family DSA graph ops, the key-sharded decode Top-K and the CP combine
-  (`helix_mla_attention`), then the output gate, the row-parallel `o_proj` over the TP x CP group and the all-reduce;
+  (`helix_mla_partials`, `helix_mla_combine`), then the output gate, the row-parallel `o_proj` over the TP x CP group
+  and the all-reduce; a generation-only step of up to 24 rows runs the CP exchange, the combine and the V
+  up-projection as one kernel per rank instead (`ops/attention/helix_value`);
 * DFlash2: the drafter (`DraftModel`), its context latents page-sharded over the CP ranks in the KV cache manager's
   unified draft cache, and the worker that manages them (`K31HelixDFlashWorker` over `K31DFlashWorker`);
 * DSpark: the family's GQA drafter (`ops/spec/dspark_drafter`) with its context rows page-sharded over the CP ranks in
@@ -135,6 +142,7 @@ import os
 import weakref
 from collections import deque
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -227,7 +235,16 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_s
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import (
     K31HelixDSABackend,
+    helix_combine_noop_rows,
+    helix_mla_combine,
+    helix_mla_partials,
+    helix_mla_predict,
     setup_helix_mappings,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_value import (
+    helix_value_exchange,
+    helix_value_rows,
+    helix_value_workspace,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.mla_outputs import (
     create_mla_outputs,
@@ -1318,6 +1335,20 @@ def padded_attention_heads(num_heads: int) -> int:
     return num_heads
 
 
+#: Generation rows up to which a generation-only step runs the CP exchange of an MLA layer's partials, their combine,
+#: the V up-projection and the output gate as one kernel per rank (``ops/attention/helix_value``) instead of the FIFO
+#: all-to-all, the combine and the V projection kernels. One launch then holds at most two row tiles per owned head,
+#: which leaves the SMs for its push-only CTAs; above it the separate kernels serve the step.
+_K31_HELIX_VALUE_MAX_ROWS = 24
+#: That kernel's push-only CTAs send all of a rank's rows while its merging CTAs load the V weight and form the gate's
+#: sigmoid, so the peers get the rows they wait for earlier. The roles change, no value does.
+_K31_HELIX_VALUE_DEDICATED_PUSHERS = True
+#: Generation calls of up to this many rows run the MLA query chain on the auxiliary stream beside the Helix indexer
+#: (``K31MLA._query_chain_beside_indexer``): the rows of this target's largest tuned decode graph, 64 requests of a
+#: 6-row verify window.
+_QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS = 384
+
+
 class K31MLA(nn.Module):
     """Kimi K3.1 MLA attention with DSA: the fused q_a / kv_a projection and its norms, the query up projection and
     absorption, the DSA indexer's top-2048 key selection and the sparse MLA attention (``mqa``, a
@@ -1346,6 +1377,14 @@ class K31MLA(nn.Module):
     _k31_o_reduced = False
     #: ``data_ptr`` of the layer input whose output gate the fused V projection already applied, else None.
     _k31_output_gate_fused: Optional[int] = None
+    #: Generation rows up to which a step takes the Helix value exchange (``_helix_value_exchange``): None until the
+    #: layer's first generation step asks ``helix_value_rows``; 0 where the deployment does not take it or the CP
+    #: group's setup failed.
+    _k31_helix_value_rows: Optional[int] = None
+    #: The CP group's workspace of that exchange, once the group's first served step set it up.
+    _k31_helix_value = None
+    #: ``(v_b_proj, a copy the kernel can read)`` where the parameter does not lie as the kernel reads it.
+    _k31_helix_value_weight: Optional[tuple] = None
 
     def __init__(
         self,
@@ -1582,6 +1621,12 @@ class K31MLA(nn.Module):
                 kv_cache_dtype=self.kv_cache_dtype,
                 skip_correction_threshold=config.skip_correction_threshold,
             )
+            # Generation calls of up to _QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS rows leave q_b to Op 2
+            # (ops/attention/dsa_graph_ops), whose generation path runs the query chain beside the Helix indexer
+            # (_query_chain_beside_indexer).
+            self.dsa_deferred_q_b = DeferredQB(
+                _QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS, self._k31_q_b, self._k31_gen_projects_q_b
+            )
         else:
             self.mqa = K31MLAAttention(
                 config.attn_backend,
@@ -1794,17 +1839,144 @@ class K31MLA(nn.Module):
             )
 
     def _attn_forward_gen(
-        self, q: torch.Tensor, attn_metadata: AttentionMetadata, **kwargs
-    ) -> torch.Tensor:
+        self,
+        q: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        value_out: Optional[torch.Tensor] = None,
+        predicted=None,
+        **kwargs,
+    ) -> Optional[torch.Tensor]:
         """The absorbed attention of one phase's rows through ``mqa``; under Helix through the engine backend, with the
-        CP partials combined into this rank's heads (``ops/attention/helix``)."""
-        if self.mapping.has_cp_helix():
-            from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import (
-                helix_mla_attention,
-            )
+        CP partials combined into this rank's heads (``ops/attention/helix``).
 
-            return helix_mla_attention(self, q, attn_metadata, **kwargs)
+        With ``value_out`` (the V projection's output buffer of a generation phase) a step the Helix value exchange
+        serves ends there: ``value_out`` holds the values of this rank's heads and None is returned
+        (``_helix_value_exchange``). ``predicted`` is the Helix call's sparse prediction where the caller made it
+        ahead (``helix_mla_predict``)."""
+        if self.mapping.has_cp_helix():
+            partial, stats = helix_mla_partials(
+                self, q, attn_metadata, predicted=predicted, **kwargs
+            )
+            if value_out is not None and self._helix_value_exchange(
+                partial, stats, attn_metadata, value_out
+            ):
+                return None
+            return helix_mla_combine(self, partial, stats, attn_metadata)
         return self.mqa.forward(q, attn_metadata, **kwargs)
+
+    def _helix_value_exchange(
+        self,
+        partial: torch.Tensor,
+        stats: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        output: torch.Tensor,
+    ) -> bool:
+        """A generation-only step of up to ``_K31_HELIX_VALUE_MAX_ROWS`` rows: the CP exchange of this rank's
+        ``partial`` and ``stats``, the combine, the V up-projection and, with the output gate's block of the packed
+        hidden-state projection at hand, the sigmoid gate as one kernel (``helix_value_exchange``) into ``output``.
+        False, with nothing launched, taken or recorded, for a step it does not serve: the generic combine and
+        ``_value_projection`` follow.
+
+        A rank whose peers run the exchange must run it too (their kernels wait for its partials), so every rank of
+        the CP group decides alike: from the deployment, from the step's row count and the types and shapes of its
+        tensors, and from the group's workspace, which the ranks create together in their first such step outside
+        CUDA graph capture and which hands out the slots. What only this rank knows (where its tensors lie in
+        memory, its gate, its no-op rows) never changes the decision: a tensor the kernel cannot read where it lies
+        is copied, and a no-op mask that does not cover the step's rows is an error.
+
+        Not inside a breakable CUDA graph: there the attention op runs eagerly between captured ops, and a replay
+        would not hand it the packed gate of the captured projection."""
+        rows = partial.shape[0]
+        limit = self._k31_helix_value_rows
+        if limit is None:
+            limit = self._k31_helix_value_rows = helix_value_rows(
+                self.mapping, self.num_heads_tp, _K31_HELIX_VALUE_MAX_ROWS
+            )
+        heads, owned = self.num_heads_tp, self.num_heads_tp_cp
+        v_weight = self.v_b_proj
+        if (
+            not 0 < rows <= limit
+            or attn_metadata.num_contexts != 0
+            or is_in_breakable_cuda_graph()
+            or torch.compiler.is_compiling()
+            or partial.dtype != torch.bfloat16
+            or partial.numel() != rows * self.num_heads_attn * self.kv_lora_rank
+            or stats.dtype != torch.float32
+            or tuple(stats.shape) != (rows, self.num_heads_attn, 2)
+            or output.dtype != torch.bfloat16
+            or output.numel() != rows * owned * self.v_head_dim
+            or v_weight.dtype != torch.bfloat16
+            or tuple(v_weight.shape) != (owned, self.v_head_dim, self.kv_lora_rank)
+        ):
+            return False
+        noop_rows = helix_combine_noop_rows(attn_metadata, rows)
+        if noop_rows is not None and noop_rows.numel() < rows:
+            # Only this rank sees its mask: turning the step down here would leave its peers' kernels waiting for
+            # this rank's partials.
+            raise ValueError(
+                f"Helix generation step of {rows} rows with a no-op mask of {noop_rows.numel()} rows"
+            )
+        workspace = self._k31_helix_value
+        if workspace is None:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            workspace = helix_value_workspace(
+                self.mapping, heads, limit, _K31_HELIX_VALUE_DEDICATED_PUSHERS
+            )
+            if workspace is None:
+                # The setup failed on a rank; every rank keeps the generic combine from here on.
+                self._k31_helix_value_rows = 0
+                return False
+            self._k31_helix_value = workspace
+        # Two consecutive exchanges of the group must differ in their slot: a step that holds one such layer keeps
+        # the generic combine after its first exchange. The last check, since it records the exchange.
+        slot = workspace.next_slot(self.layer_idx) if rows <= workspace.rows_served else None
+        if slot is None:
+            return False
+        # This rank's own layouts, as the kernel reads them: the real heads of the padded rows, in place.
+        partial = partial.reshape(rows, -1)[:, : heads * self.kv_lora_rank]
+        if partial.stride(1) != 1 or partial.stride(0) % 8 or partial.data_ptr() % 16:
+            partial = partial.clone(memory_format=torch.contiguous_format)
+        stats = stats[:, :heads]
+        if (
+            stats.stride(2) != 1
+            or stats.stride(1) != 2
+            or stats.stride(0) % 2
+            or stats.data_ptr() % 8
+        ):
+            stats = stats.clone(memory_format=torch.contiguous_format)
+        if noop_rows is not None:
+            noop_rows = noop_rows.reshape(-1)[:rows].to(torch.bool).contiguous()
+        if not v_weight.is_contiguous() or v_weight.data_ptr() % 16:
+            held = self._k31_helix_value_weight
+            if held is None or held[0] is not v_weight:
+                held = (v_weight, v_weight.detach().clone(memory_format=torch.contiguous_format))
+                self._k31_helix_value_weight = held
+            v_weight = held[1]
+        gate = gate_hidden = None
+        packed = getattr(self, PACKED_GATE_OUT, None)
+        if getattr(self, "use_output_gate", False) and packed is not None:
+            gate_hidden, gate = packed[0], packed[1][:rows]
+            if (
+                gate.dtype != torch.bfloat16
+                or tuple(gate.shape) != (rows, owned * self.v_head_dim)
+                or gate.stride(1) != 1
+                or gate.stride(0) % 2
+                or gate.data_ptr() % 4
+            ):
+                gate = None
+        direct = output.is_contiguous() and tuple(output.shape) == (rows, owned * self.v_head_dim)
+        value = helix_value_exchange(
+            workspace, partial, stats, noop_rows, gate, v_weight, slot, output if direct else None
+        )
+        if not direct:
+            output.copy_(value.view(output.shape))
+        if gate is not None:
+            # The kernel applied the gate, so _apply_output_gate passes this input's output through; without it
+            # the generic gate follows. Set once the launch is issued: a launch that failed gated nothing.
+            setattr(self, PACKED_GATE_OUT, None)
+            self._k31_output_gate_fused = gate_hidden.data_ptr()
+        return True
 
     def _bmm_bf16_out(self, a, b_no_transpose, b_transposed, output):
         """BF16 absorption BMM (cuBLAS): ``output = a @ b_transposed`` per head."""
@@ -1822,6 +1994,13 @@ class K31MLA(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         num_tokens = q.shape[0]
+        if self._query_chain_beside_indexer(attn_metadata, num_tokens):
+            return self._forward_generation_beside_indexer(
+                q, attn_metadata, output, latent_cache, kwargs
+            )
+        assert q.shape[-1] == self.num_heads_tp * self.qk_head_dim, (
+            "q_b was deferred to a path that skips it"
+        )
         q_nope, q_pe = q.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
@@ -1919,6 +2098,7 @@ class K31MLA(nn.Module):
         attn_out_latent = self._attn_forward_gen(
             fused_q,
             attn_metadata,
+            value_out=output,
             attention_input_type=AttentionInputType.generation_only,
             latent_cache=latent_cache,  # kvcache and k_pe
             q_pe=q_pe_attn,  # used by `invokeMLARopeGeneration`
@@ -1932,10 +2112,150 @@ class K31MLA(nn.Module):
         )
         fused_q = None
 
+        if attn_out_latent is None:
+            # The Helix value exchange wrote the values of this rank's heads (``_helix_value_exchange``).
+            return output
         assert attn_out_latent.shape[0] == q.shape[0]
         return self._value_projection(
             attn_out_latent, output, fuse_gate=attn_metadata.num_contexts == 0
         )
+
+    def _k31_q_b(self, q_normed: torch.Tensor) -> torch.Tensor:
+        """The ``q_b`` projection Op 1 left to Op 2 (``dsa_deferred_q_b``): the same call as Op 1 makes."""
+        return k31_low_m_linear(
+            q_normed, self.q_b_proj.weight, getattr(self, "_k31_low_m_plan", None), True
+        )
+
+    def _k31_gen_projects_q_b(self, q: torch.Tensor, attn_metadata: AttentionMetadata) -> bool:
+        """Whether the generation path runs the deferred ``q_b`` itself, beside the indexer
+        (``_query_chain_beside_indexer``)."""
+        return self._query_chain_beside_indexer(attn_metadata, q.shape[0])
+
+    def _query_chain_beside_indexer(
+        self, attn_metadata: AttentionMetadata, num_tokens: int
+    ) -> bool:
+        """Whether a generation call of ``num_tokens`` rows runs its query chain (the deferred ``q_b``, the padding
+        heads, the W_UK absorption, mla_rope_generation) on the auxiliary stream beside the Helix indexer: a
+        generation-only call of unpadded rows under Helix, with a BF16 absorption, over an FP8 latent pool without
+        KV offload (where the call's prediction can be made ahead of it, ``helix_mla_predict``)."""
+        md = attn_metadata
+        mqa = self.mqa
+        return (
+            0 < num_tokens <= _QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS
+            and md.num_contexts == 0
+            and md.num_tokens == num_tokens
+            and self.mapping.has_cp_helix()
+            and getattr(mqa, "has_fp8_kv_cache", False)
+            and not mqa.sparse_params.enable_kv_cache_offload
+            and self.k_b_proj_trans.dtype == torch.bfloat16
+        )
+
+    def _rope_generation_buffers(self, attn_metadata, num_tokens: int, device) -> SimpleNamespace:
+        """mla_rope_generation's outputs besides the query, over an FP8 latent pool: the trtllm-gen scheduler
+        buffers, the BMM scales and the FP8 query, sized as ``forward_absorption_generation`` sizes them."""
+        md = attn_metadata
+        cu_rows = (
+            max(md.num_seqs, num_tokens) + 1
+            if getattr(md, "is_ragged_verify", False)
+            else md.num_seqs + 1
+        )
+        width = self.kv_lora_rank + self.qk_rope_head_dim
+        return SimpleNamespace(
+            cu_q=torch.empty(cu_rows, dtype=torch.int32, device=device),
+            cu_kv=torch.empty(cu_rows, dtype=torch.int32, device=device),
+            counter=torch.empty(1, dtype=torch.uint32, device=device),
+            bmm1=torch.empty(2, dtype=torch.float32, device=device),
+            bmm2=torch.empty(1, dtype=torch.float32, device=device),
+            q8=torch.empty(
+                num_tokens, self.num_heads_attn, width, dtype=torch.uint8, device=device
+            ),
+        )
+
+    def _forward_generation_beside_indexer(
+        self, q, attn_metadata, output, latent_cache, kwargs
+    ) -> torch.Tensor:
+        """Generation rows with the query chain beside the Helix indexer (``_query_chain_beside_indexer``): this
+        stream predicts the call's Top-K (``helix_mla_predict``: the indexer logits, this rank's Top-K and the CP
+        merge) while the auxiliary stream runs the deferred ``q_b``, the padding heads, the W_UK absorption and
+        mla_rope_generation; the attention call then takes that prediction instead of predicting, and the step ends
+        as on the one-stream path (``_attn_forward_gen``: the CP combine and the V projection, or the Helix value
+        exchange). The two chains share no buffer (the indexer reads the index keys and writes the Top-K and its row
+        lengths; the query chain reads the latent query and appends the new latents), so these are the same kernels
+        on the same inputs as the one-stream path: the same bits."""
+        num_tokens = q.shape[0]
+        md = attn_metadata
+        rope = self._rope_generation_buffers(md, num_tokens, q.device)
+
+        def query_chain():
+            projected = (
+                self._k31_q_b(q) if q.shape[-1] != self.num_heads_tp * self.qk_head_dim else q
+            )
+            q_nope, q_pe = projected.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+            if self.num_heads_attn != self.num_heads_tp:
+                rope.q8[:, self.num_heads_tp :].zero_()
+            q_pe = self._padded_q_pe(q_pe)
+            fused_q = self._new_fused_q(projected, num_tokens)
+            self._bmm_bf16_out(
+                q_nope.transpose(0, 1),
+                self.k_b_proj_trans,
+                self.k_b_proj_trans.transpose(1, 2),
+                fused_q[:, : self.num_heads_tp, : self.kv_lora_rank].transpose(0, 1),
+            )
+            self._rope_generation(
+                fused_q,
+                q_pe,
+                latent_cache,
+                md,
+                rope.cu_q,
+                rope.cu_kv,
+                rope.counter,
+                rope.bmm1,
+                rope.bmm2,
+                rope.q8,
+            )
+            return fused_q, q_pe
+
+        predicted, (fused_q, q_pe) = maybe_execute_in_parallel(
+            lambda: helix_mla_predict(
+                self,
+                q,
+                md,
+                attention_input_type=AttentionInputType.generation_only,
+                sparse_backend_args=kwargs.get("sparse_backend_args"),
+            ),
+            query_chain,
+            self.ln_events[0],
+            self.ln_events[1],
+            self.aux_stream,
+        )
+        logger.info_once(
+            "Kimi K3.1 MLA: Helix sparse MLA with the query chain beside the indexer",
+            key="k31_helix_mla_query_chain_beside_indexer",
+        )
+        width = self.kv_lora_rank + self.qk_rope_head_dim
+        attn_out_latent = self._attn_forward_gen(
+            fused_q.view([num_tokens, self.num_heads_attn * width]),
+            md,
+            value_out=output,
+            predicted=predicted,
+            attention_input_type=AttentionInputType.generation_only,
+            latent_cache=latent_cache,
+            q_pe=q_pe,
+            cu_q_seqlens=rope.cu_q,
+            cu_kv_seqlens=rope.cu_kv,
+            fmha_scheduler_counter=rope.counter,
+            mla_bmm1_scale=rope.bmm1,
+            mla_bmm2_scale=rope.bmm2,
+            quant_q_buffer=rope.q8,
+            **kwargs,
+        )
+        if attn_out_latent is None:
+            # The Helix value exchange wrote the values of this rank's heads (``_helix_value_exchange``).
+            return output
+        assert attn_out_latent.shape[0] == num_tokens
+        return self._value_projection(attn_out_latent, output, fuse_gate=md.num_contexts == 0)
 
     def _value_projection(
         self,
