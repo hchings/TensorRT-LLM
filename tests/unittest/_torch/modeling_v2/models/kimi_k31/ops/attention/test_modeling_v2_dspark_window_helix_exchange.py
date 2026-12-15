@@ -21,15 +21,17 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window import (
     gqa_window_attention_reference,
     helix_gqa_window_partial,
-    helix_gqa_window_plan,
     helix_gqa_window_shard_attention,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard import (
     combine_helix_partials,
 )
 
-__extra_import_path__ = ["../.."]
-from _k31_utils import on_sm  # noqa: E402 — needs the path declared above
+__extra_import_path__ = [".", "../.."]
+from _k31_dspark_helix_inputs import (
+    helix_block_decode,  # noqa: E402 — needs the path declared above
+)
+from _k31_utils import on_sm  # noqa: E402
 
 gpu = on_sm(103, 107, reason="the Helix combine kernels run on a GPU")
 
@@ -46,51 +48,6 @@ _CELLS = {
         cp=8, kv_heads=16, group=6, head_dim=64, page=8, window=48, block=4, ctx=(0, 5, 70, 300)
     ),
 }
-
-
-def _decode(cell: dict, seed: int, device: str):
-    """One block decode's dense inputs and every CP rank's pool and plan.
-
-    Global page ``g`` of a request lives on CP rank ``g % cp`` as local page ``g // cp``; a rank's pool is NaN
-    wherever it holds no committed row, so a padding slot that reached the result would show. Keys, values and
-    queries are BF16, so the dense reference reads what the pools hold.
-
-    Returns:
-        ``(ctx_len, keys, values, query)`` on the CPU, then ``(flat_query, block_rows, ranks)`` on ``device``:
-        ``[B * block, H, head_dim]`` queries, ``[B * block, row]`` block rows and ``(pool, plan)`` per CP rank.
-    """
-    g = torch.Generator().manual_seed(seed)
-    cp, kv_heads, head_dim = cell["cp"], cell["kv_heads"], cell["head_dim"]
-    page, block = cell["page"], cell["block"]
-    ctx_len = torch.tensor(cell["ctx"])
-    batch = len(cell["ctx"])
-    positions = int(ctx_len.max()) + block
-    shape = (batch, positions, kv_heads, head_dim)
-    keys = torch.randn(shape, generator=g).bfloat16()
-    values = torch.randn(shape, generator=g).bfloat16()
-    query = torch.randn((batch, block, kv_heads * cell["group"], head_dim), generator=g).bfloat16()
-    rows = torch.cat((keys.flatten(2), values.flatten(2)), dim=-1)
-    block_rows = torch.stack(
-        [rows[b, int(ctx_len[b]) + j] for b in range(batch) for j in range(block)]
-    )
-    global_pages = -(-positions // page)
-    local_pages = -(-global_pages // cp)
-    table = torch.arange(batch * local_pages).view(batch, local_pages)
-    ranks = []
-    for cp_rank in range(cp):
-        pool = torch.full(
-            (batch * local_pages, page, rows.shape[-1]), torch.nan, dtype=torch.bfloat16
-        )
-        for b in range(batch):
-            for p in range(cp_rank, global_pages, cp):
-                held = rows[b, p * page : min((p + 1) * page, int(ctx_len[b]))]
-                pool[table[b, p // cp], : held.shape[0]] = held
-        plan = helix_gqa_window_plan(
-            table.to(device), ctx_len.to(device), block, cell["window"], page, cp, cp_rank
-        )
-        ranks.append((pool.to(device), plan))
-    flat_query = query.reshape(batch * block, -1, head_dim).to(device)
-    return (ctx_len, keys, values, query), (flat_query, block_rows.to(device), ranks)
 
 
 def _mapping(cp: int, rank: int, nccl: bool):
@@ -152,7 +109,9 @@ def test_rank_shards_match_the_all_gather_merge_and_dense_attention(name, transp
 
     cell = _CELLS[name]
     cp, kv_heads, head_dim = cell["cp"], cell["kv_heads"], cell["head_dim"]
-    (ctx_len, keys, values, query), (flat_query, block_rows, ranks) = _decode(cell, 7, "cuda")
+    (ctx_len, keys, values, query), (flat_query, block_rows, ranks) = helix_block_decode(
+        cell, 7, "cuda"
+    )
     partials, lses = zip(
         *(
             helix_gqa_window_partial(flat_query, pool, plan, block_rows, kv_heads, head_dim)
