@@ -19,7 +19,7 @@ import _k31_dsa_inputs as inputs  # noqa: E402
 from _k31_utils import on_sm, sample_cells
 from _validating import certifying  # noqa: E402,F401
 
-pytestmark = on_sm(107)
+pytestmark = on_sm(103, 107)
 
 #: A boundary and a typical cell of ``op.CELLS``.
 _CELLS = sample_cells(op.CELLS, size_key="batch")[:2]
