@@ -290,6 +290,19 @@ def _fused_dsa_helix_decode_metadata_kernel(
     tl.store(kv_lens_expanded_ptr + t, tl.maximum(bounds, 1), mask=mask_t)
 
 
+def fused_dsa_helix_decode_metadata_blocks(
+    num_seqs: int, num_tokens: int, width: int
+) -> tuple[int, int, int]:
+    """The block sizes ``(BLOCK_S, BLOCK_T, BLOCK_W)`` of the launch for a step of ``num_seqs`` requests,
+    ``num_tokens`` tokens and ``width`` verify tokens per request. Triton compiles the kernel once per
+    distinct triple (:func:`prewarm_fused_dsa_helix_decode_metadata`)."""
+    return (
+        triton.next_power_of_2(num_seqs),
+        min(128, triton.next_power_of_2(num_tokens)),
+        triton.next_power_of_2(max(width, 1)),
+    )
+
+
 def fused_dsa_helix_decode_metadata(
     seq_lens: torch.Tensor,  # int32 [num_seqs]
     kv_lens: torch.Tensor,  # int32 [num_seqs]
@@ -335,9 +348,7 @@ def fused_dsa_helix_decode_metadata(
     scale_size = index_head_dim // quant_block_size * 4  # float32 = 4 bytes
     block_stride = tokens_per_block * (data_bytes_per_token + scale_size)
     scale_base_offset = tokens_per_block * data_bytes_per_token
-    block_s = triton.next_power_of_2(num_seqs)
-    block_t = min(128, triton.next_power_of_2(num_tokens))
-    block_w = triton.next_power_of_2(max(width, 1))
+    block_s, block_t, block_w = fused_dsa_helix_decode_metadata_blocks(num_seqs, num_tokens, width)
     grid = (1 + triton.cdiv(num_tokens, block_t),)
     _fused_dsa_helix_decode_metadata_kernel[grid](
         seq_lens,
@@ -368,6 +379,69 @@ def fused_dsa_helix_decode_metadata(
         BLOCK_T=block_t,
         BLOCK_W=block_w,
     )
+
+
+def fused_dsa_helix_decode_metadata_variants(
+    batch_sizes, tokens_per_request: int, width: int
+) -> tuple[tuple[int, tuple[int, int, int]], ...]:
+    """One ``(batch size, block sizes)`` per distinct block-size triple among steps of ``batch_sizes``
+    requests of ``tokens_per_request`` tokens each: the smallest batch size of each triple, ascending."""
+    variants = {}
+    for batch in sorted({int(b) for b in batch_sizes if int(b) > 0}):
+        blocks = fused_dsa_helix_decode_metadata_blocks(batch, batch * tokens_per_request, width)
+        variants.setdefault(blocks, batch)
+    return tuple((batch, blocks) for blocks, batch in variants.items())
+
+
+def prewarm_fused_dsa_helix_decode_metadata(
+    device: torch.device,
+    batch_sizes,
+    tokens_per_request: int,
+    *,
+    max_blocks: int,
+    kv_lens_2d_width: int,
+    tokens_per_block: int,
+    index_head_dim: int,
+    quant_block_size: int,
+    data_bytes_per_token: int,
+) -> tuple[tuple[int, int, int], ...]:
+    """Compile the kernel of a deployment ahead of its first decode step: one launch per block-size
+    triple of :func:`fused_dsa_helix_decode_metadata_variants`, over zero-filled tensors with a step's
+    dtypes and row widths (``max_blocks`` block-table columns, ``kv_lens_2d_width`` columns of 2D
+    lengths), which Triton compiles by, as it does by the page and index-key sizes.
+
+    Returns the triples launched (none off a GPU)."""
+    if device.type != "cuda":
+        return ()
+    width = min(tokens_per_request, kv_lens_2d_width)
+    variants = fused_dsa_helix_decode_metadata_variants(batch_sizes, tokens_per_request, width)
+
+    def zeros(shape, dtype):
+        return torch.zeros(shape, dtype=dtype, device=device)
+
+    for batch, _ in variants:
+        num_tokens = batch * tokens_per_request
+        fused_dsa_helix_decode_metadata(
+            torch.full((batch,), tokens_per_request, dtype=torch.int32, device=device),
+            zeros((batch,), torch.int32),
+            zeros((batch, max_blocks), torch.int32),
+            zeros((num_tokens,), torch.int32),
+            zeros((num_tokens,), torch.int32),
+            zeros((num_tokens,), torch.int32),
+            zeros((num_tokens,), torch.int64),
+            zeros((num_tokens,), torch.int64),
+            zeros((batch + 1,), torch.int64),
+            zeros((batch + 1,), torch.int64),
+            zeros((batch, kv_lens_2d_width), torch.int32),
+            zeros((num_tokens,), torch.int32),
+            num_tokens=num_tokens,
+            width=width,
+            tokens_per_block=tokens_per_block,
+            index_head_dim=index_head_dim,
+            quant_block_size=quant_block_size,
+            data_bytes_per_token=data_bytes_per_token,
+        )
+    return tuple(blocks for _, blocks in variants)
 
 
 ########################################################
