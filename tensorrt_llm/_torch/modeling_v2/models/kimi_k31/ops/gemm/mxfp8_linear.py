@@ -20,9 +20,10 @@ On SM103 (when ``TRTLLM_K31_MXFP8_LOWM`` is enabled, the default):
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import os
-from typing import Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -53,6 +54,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.rubin_mxfp8_gemm i
     _alpha,
     dequantize_mxfp8,
     mxfp8_scales_to_r128c4,
+    quantize_mxfp8_reference,
     rubin_mxfp8_gemm,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.rubin_mxfp8_linear import (
@@ -70,13 +72,17 @@ if IS_CUTLASS_DSL_AVAILABLE:
         MAX_M as MXFP8_LOWM_MAX_M,
     )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.mxfp8_lowm_gemm import (
+        Mxfp8LowMTactic,
         can_run_mxfp8_lowm,
         can_run_mxfp8_preq,
         clear_mxfp8_weight_panels,
+        compile_mxfp8_lowm_gemm,
         is_weight_panels,
+        max_a_stages,
         mxfp8_lowm_enabled,
         run_mxfp8_lowm_gemm,
         run_mxfp8_lowm_prequantized,
+        select_lowm_tactic,
         select_shared_verify_preq_tactic,
         select_shared_verify_tactic,
         unpack_mxfp8_weight_panels,
@@ -254,9 +260,19 @@ def mxfp8_gemm_prequantized(
 
 
 def mxfp8_project(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, *, shared_verify: bool = False
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    shared_verify: bool = False,
+    tactic: Optional[Mxfp8LowMTactic] = None,
 ) -> torch.Tensor:
-    """``x @ weight.T`` over the leading dims of ``x`` for an E4M3 weight and its R128c4 scales."""
+    """``x @ weight.T`` over the leading dims of ``x`` for an E4M3 weight and its R128c4 scales.
+
+    ``tactic``, where given, is the few-row kernels' tactic for the call, in place of their own choice for its row
+    count (``select_lowm_tactic``); the paths that do not launch those kernels ignore it. None keeps that choice,
+    except under ``shared_verify``, which takes the shared verify tactic for the row count.
+    """
     rows = x.reshape(-1, x.shape[-1])
     if rows.shape[0] == 0:
         out = rows.new_empty((0, weight.shape[0]), dtype=torch.bfloat16)
@@ -267,18 +283,100 @@ def mxfp8_project(
             and not torch.compiler.is_compiling()
             and can_run_mxfp8_lowm(rows_c, weight, scale)
         ):
-            tactic = (
-                select_shared_verify_tactic(rows_c.shape[0], *weight.shape)
-                if shared_verify
-                else None
-            )
-            out = run_mxfp8_lowm_gemm(rows_c, weight, scale, tactic=tactic)
+            chosen = tactic
+            if chosen is None and shared_verify:
+                chosen = select_shared_verify_tactic(rows_c.shape[0], *weight.shape)
+            out = run_mxfp8_lowm_gemm(rows_c, weight, scale, tactic=chosen)
         else:
             act, act_scale = mxfp8_quantize_activation(rows_c)
             out = mxfp8_gemm_prequantized(act, act_scale, weight, scale)
     else:
         out = rubin_mxfp8_linear(rows.contiguous(), weight, scale)
     return out.reshape(*x.shape[:-1], weight.shape[0])
+
+
+def mxfp8_quantize_weight(
+    weight: torch.Tensor, rows_per_chunk: int = 1024
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """A floating-point ``[N, K]`` weight as MXFP8, the operands of :func:`mxfp8_project`.
+
+    Returns the E4M3 ``[N, K]`` values and the flat R128c4 scales: every 32 inputs of a row share the
+    smallest power of two at or above ``amax / 448`` (``quantize_mxfp8_reference``). The rows are
+    converted ``rows_per_chunk`` at a time, which bounds the FP32 intermediates next to the weight.
+    """
+    if weight.dim() != 2 or weight.shape[1] % MXFP8_SF_VEC:
+        raise ValueError(
+            f"mxfp8_quantize_weight takes an [N, K] weight with K a multiple of {MXFP8_SF_VEC}, "
+            f"got {tuple(weight.shape)}"
+        )
+    n, k = weight.shape
+    values = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=weight.device)
+    scales = torch.empty((n, k // MXFP8_SF_VEC), dtype=torch.uint8, device=weight.device)
+    value_bytes = values.view(torch.uint8)
+    for start in range(0, n, rows_per_chunk):
+        stop = min(start + rows_per_chunk, n)
+        chunk_values, chunk_scales = quantize_mxfp8_reference(weight[start:stop])
+        value_bytes[start:stop] = chunk_values.view(torch.uint8)
+        scales[start:stop] = chunk_scales
+    if values.is_cuda and not torch.cuda.is_current_stream_capturing():
+        _alpha(values.device)
+    return values, mxfp8_scales_to_r128c4(scales)
+
+
+def _mxfp8_lowm_serves(weight: torch.Tensor, scale: torch.Tensor) -> bool:
+    """Whether the few-row kernels serve :func:`mxfp8_project` calls on ``weight``: on a GPU of SM 10.3, with the
+    CuTe DSL, and for a weight and scales they take (``can_run_mxfp8_lowm``)."""
+    if not IS_CUTLASS_DSL_AVAILABLE or not weight.is_cuda or get_sm_version() != 103:
+        return False
+    probe = torch.empty((1, weight.shape[1]), dtype=torch.bfloat16, device=weight.device)
+    return can_run_mxfp8_lowm(probe, weight, scale)
+
+
+def mxfp8_prewarm_project(weight: torch.Tensor, scale: torch.Tensor, max_rows: int) -> int:
+    """Compile the few-row kernels :func:`mxfp8_project` launches for ``weight`` at 1 to ``max_rows`` rows.
+
+    The kernels compile on their first call per tactic. This compiles them here, once per distinct tactic
+    of the row range and without launching one, so that no later call compiles. Returns the number of
+    tactics: 0 where the few-row kernels do not serve the weight (off the GPU, off SM 10.3, without the
+    CuTe DSL, or with ``TRTLLM_K31_MXFP8_LOWM=0``), which then compiles nothing.
+    """
+    if not _mxfp8_lowm_serves(weight, scale):
+        return 0
+    n, k = weight.shape
+    rows_of_tactic = {}
+    for rows in range(1, min(max_rows, MXFP8_LOWM_MAX_M) + 1):
+        rows_of_tactic.setdefault(select_lowm_tactic(rows, n, k), rows)
+    for rows in rows_of_tactic.values():
+        compile_mxfp8_lowm_gemm(rows, n, k)
+    return len(rows_of_tactic)
+
+
+def mxfp8_deep_ring_tactics(
+    weight: torch.Tensor, scale: torch.Tensor, max_rows: int
+) -> Dict[int, Mxfp8LowMTactic]:
+    """The few-row kernel's tactic at its deepest weight ring, for each row count of 1 to ``max_rows`` whose own
+    tactic for ``weight`` (``select_lowm_tactic``) keeps a shallower ring, with its kernel compiled.
+
+    The weight ring is the K tiles of the weight a block of the few-row kernel loads ahead of its MMA
+    (``Mxfp8LowMTactic.a_stages``); the deepest is the most the block's shared memory holds (``max_a_stages``).
+    Each tactic here is the row count's own with that depth alone changed: the block loads the same tiles and
+    sums them in the same order, so :func:`mxfp8_project` with it (``tactic``) returns the bits of the call
+    without. Empty where the few-row kernels do not serve the weight (as :func:`mxfp8_prewarm_project`) and where
+    every row count runs its deepest ring already; the row counts of the two-kernel tactic keep their own.
+    """
+    if not _mxfp8_lowm_serves(weight, scale):
+        return {}
+    n, k = weight.shape
+    tactics = {}
+    for rows in range(1, min(max_rows, MXFP8_LOWM_MAX_M) + 1):
+        own = select_lowm_tactic(rows, n, k)
+        if not isinstance(own, Mxfp8LowMTactic):
+            continue
+        deepest = max_a_stages(n, k, own)
+        if deepest > own.a_stages:
+            tactics[rows] = dataclasses.replace(own, a_stages=deepest)
+            compile_mxfp8_lowm_gemm(rows, n, k, tactic=tactics[rows])
+    return tactics
 
 
 def merge_mxfp8_projection_weights(

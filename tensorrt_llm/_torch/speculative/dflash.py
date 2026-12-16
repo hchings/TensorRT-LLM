@@ -31,6 +31,7 @@ from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
 from ..modules.logits_processor import LogitsProcessor
+from ..pyexecutor import step_inputs
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAcceptance
@@ -2470,8 +2471,11 @@ class DFlashWorker(SpecWorkerBase):
             if not mapping:
                 continue
             slots, values = zip(*mapping.items())
-            slots_pinned = torch.tensor(slots, dtype=torch.long, pin_memory=pinned)
             vals_pinned = torch.tensor(values, dtype=torch.long, pin_memory=pinned)
+            # The forward is the first reader of the slots' lengths and base pages.
+            if step_inputs.index_copy_metadata_(target, slots, vals_pinned):
+                continue
+            slots_pinned = torch.tensor(slots, dtype=torch.long, pin_memory=pinned)
             target.index_copy_(
                 0,
                 slots_pinned.to(target.device, non_blocking=True),

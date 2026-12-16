@@ -540,6 +540,17 @@ class DecoderRunner(ScheduledModelRunner):
                 return self._forward_decoder(inputs, resource_manager, is_dummy=is_dummy)
             except BaseException:
                 # A failed step issues none of its packed copies, so forget the shadows recorded for them too.
+                # A staged write whose owner mirrors the device value on the host (a drafter's slot lengths, base
+                # pages and position offsets) is dropped with the mirror already updated. That is safe only while
+                # no request of the failed step runs another step: such an owner writes a slot again when its
+                # request leaves and when a new one binds it. The executor sees to that in two ways.
+                # PyExecutor._forward_step calls _handle_errors for all active requests, which fails them, except
+                # a request whose KV blocks an unpinned transfer still touches: its failure is parked, and it stays
+                # active until _sweep_transfer_held_failures fails it. PyExecutor._schedule keeps the parked
+                # requests out of the scheduler's list, but only at pp_size == 1. The one model that arms a pack
+                # issued after preparation, the Kimi K3.1 helix8 target, asserts pp_size == 1 when it is built
+                # (K31ForCausalLM.__init__). A path that runs these requests again, or such a pack under pipeline
+                # parallelism, must reset the mirrors.
                 step_inputs.discard()
                 if self._h2d_cache is not None:
                     self._h2d_cache.clear()
@@ -1015,9 +1026,6 @@ class DecoderRunner(ScheduledModelRunner):
                     tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
                     execution_tokens=prepared.kwargs["input_ids"].size(dim=0),
                 )
-            if self._step_pack is not None and self._step_pack.issue_after_prepare:
-                # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
-                step_inputs.flush()
             inputs = prepared.kwargs
             runtime_draft_len = prepared.runtime_draft_len
             if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
@@ -1037,6 +1045,10 @@ class DecoderRunner(ScheduledModelRunner):
                         attn_metadata,
                         resource_manager,
                     )
+            if self._step_pack is not None and self._step_pack.issue_after_prepare:
+                # The model's pack is issued here, after the step's input preparation and the drafter's, and before
+                # the input-copy event below (no-op when it is not open).
+                step_inputs.flush()
             if execution_promoted_context_ids:
                 self._inputs.record_promoted_iter_states(scheduled_requests)
             self._inputs.record_input_copy()

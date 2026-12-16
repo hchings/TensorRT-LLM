@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
@@ -1310,11 +1311,14 @@ class Indexer(nn.Module):
         metadata.host_slot_mapping_fp8[:total_new_kv_tokens] = fp8_flat_indices
         metadata.host_slot_mapping_scale[:total_new_kv_tokens] = scale_flat_indices
 
-        metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
+        # The forward is the first reader of the slot mappings.
+        step_inputs.copy_metadata_(
+            metadata.slot_mapping_fp8[:total_new_kv_tokens],
+            metadata.host_slot_mapping_fp8[:total_new_kv_tokens],
         )
-        metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
+        step_inputs.copy_metadata_(
+            metadata.slot_mapping_scale[:total_new_kv_tokens],
+            metadata.host_slot_mapping_scale[:total_new_kv_tokens],
         )
 
     @staticmethod
@@ -1493,6 +1497,14 @@ class Indexer(nn.Module):
         num_generations = metadata.num_generations
         # A full rebuild clears the stale marker.
         metadata.indexer_schedule_stale = False
+        if (
+            not metadata.use_expanded_buffers_for_mtp
+            or getattr(metadata, "_indexer_compress_ratio", 1) > 1
+        ):
+            # The step's KV lengths are read on the device below: by the schedule of a step with one row per
+            # request, and by the indexer's own lengths when it compresses the KV (a division of them; at ratio 1
+            # a view, which reads nothing here).
+            step_inputs.flush_metadata()
         gen_seq_lens = metadata.get_indexer_kv_lens(
             metadata.kv_lens_cuda_runtime[num_contexts : num_contexts + num_generations]
         )
@@ -1516,6 +1528,8 @@ class Indexer(nn.Module):
             # Expand schedule metadata buffer (only generation). The DeepGEMM
             # API requires 2D; each expanded token becomes a (1,) row.
             num_tokens = sum(metadata.gen_token_repeat_list())
+            if step_inputs.CHECK_MODE:
+                step_inputs.expect_issued(metadata.kv_lens_expanded_cuda[:num_tokens])
             scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
                 metadata.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
                 _DG_SCHEDULE_BLOCK_KV,

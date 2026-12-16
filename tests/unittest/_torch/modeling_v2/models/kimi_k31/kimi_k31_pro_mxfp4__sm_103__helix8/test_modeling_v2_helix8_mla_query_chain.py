@@ -6,8 +6,9 @@
 A generation step of up to ``_QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS`` rows predicts its Top-K on the calling stream
 while the auxiliary stream runs the deferred ``q_b``, the padding heads, the W_UK absorption and the generation RoPE;
 the attention call takes that prediction, and the step ends as on the one-stream path: the CP combine and the V
-projection, or the Helix value exchange. Which steps take the path, where each launch is issued, and that the
-attention call, the value exchange and the output see the same bits as on the one-stream path.
+projection, or the Helix value exchange. Which steps take the path, where each launch is issued (the two streams
+fork where the prediction records it, behind its index logits), and that the attention call, the value exchange and
+the output see the same bits as on the one-stream path.
 """
 
 from contextlib import contextmanager
@@ -35,6 +36,8 @@ _WIDTH = _KV_LORA + _ROPE
 #: A step of 2 requests with 3-row verify windows.
 _REQUESTS, _ROWS = 2, 6
 _MAX_ROWS = modeling._QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS
+#: The byte the test leaves in the FP8 query the query chain allocates.
+_AS_ALLOCATED = 173
 
 
 def _order(calls, *names):
@@ -105,6 +108,37 @@ def test_other_steps_keep_the_one_stream_path(mla_changes, step_changes, rows: i
     assert not mla._k31_gen_projects_q_b(torch.empty(rows, _Q_LORA), step)
 
 
+@pytest.mark.parametrize("fp8_pool", [True, False], ids=["fp8_pool", "another_pool"])
+def test_the_chain_pads_q_pe_in_the_query_over_an_fp8_pool_only(fp8_pool: bool) -> None:
+    """Over an FP8 latent pool the kernel writes every head of the FP8 query and leaves the query's RoPE columns
+    alone: the chain copies ``q_pe`` there and fills nothing of the FP8 query. Over any other pool the kernel writes
+    the rotated query into those columns, so the chain keeps the one-stream path's launches: a padded ``q_pe`` in a
+    buffer of its own and the zero fill of the FP8 query's padding heads."""
+    mla = _mla(fp8_pool=fp8_pool)
+    q_pe = torch.randn(_ROWS, _HEADS, _ROPE, generator=torch.Generator().manual_seed(13)).bfloat16()
+    fused_q = mla._new_fused_q(q_pe, _ROWS)
+    fused_q[:, :_HEADS] = 7
+    quant_q = torch.full((_ROWS, _PADDED, _WIDTH), _AS_ALLOCATED, dtype=torch.uint8)
+
+    padded = mla._q_pe_in_fused_q(fused_q, q_pe, quant_q)
+
+    assert padded.shape == (_ROWS, _PADDED, _ROPE)
+    assert torch.equal(padded[:, :_HEADS], q_pe) and not padded[:, _HEADS:].any()
+    assert (padded.data_ptr() == fused_q[:, :, _KV_LORA:].data_ptr()) == fp8_pool
+    # The query's latent columns and its padding heads are not this copy's.
+    assert bool((fused_q[:, :_HEADS, :_KV_LORA] == 7).all()) and not fused_q[:, _HEADS:].any()
+    if fp8_pool:
+        assert padded.stride() == fused_q.stride()
+        assert bool((quant_q == _AS_ALLOCATED).all())
+    else:
+        assert bool((fused_q[:, :_HEADS, _KV_LORA:] == 7).all())
+        assert bool((quant_q[:, :_HEADS] == _AS_ALLOCATED).all()) and not quant_q[:, _HEADS:].any()
+
+    # Without padding heads there is nothing to pad: q_pe as it is, and no launch.
+    mla.num_heads_attn = _HEADS
+    assert mla._q_pe_in_fused_q(fused_q, q_pe, quant_q) is q_pe
+
+
 @pytest.mark.parametrize("value_exchange", [False, True], ids=["combine", "exchange"])
 @pytest.mark.parametrize("multi_stream", [True, False], ids=["forked", "serial"])
 def test_generation_runs_the_query_chain_beside_the_indexer(
@@ -114,6 +148,8 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
     current_stream = "main"
     aux_stream = object()
     predictions = []
+    handed = []
+    roped = []
     seen = []
     exchanged = []
 
@@ -149,26 +185,40 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
         out.copy_(torch.bmm(a.float(), b.float()).to(out.dtype))
 
     def fake_rope(fused_q, q_pe, latent_cache, md, cu_q, cu_kv, counter, bmm1, bmm2, q8):
-        """What mla_rope_generation leaves over an FP8 pool: the FP8 query of the real heads and the scheduler
-        buffers; the rope half of ``fused_q`` stays unwritten."""
+        """What mla_rope_generation leaves over an FP8 pool: every head of the FP8 query, from the latent columns of
+        ``fused_q`` and from ``q_pe``, and the scheduler buffers; it writes neither input and does not read the
+        RoPE columns of ``fused_q`` as part of the query."""
         calls.append(("rope", current_stream))
         assert q_pe.shape == (_ROWS, _PADDED, _ROPE) and not q_pe[:, _HEADS:].any()
-        latent = fused_q[:, :_HEADS, :_KV_LORA].float()
-        q8[:, :_HEADS, :_KV_LORA] = latent.abs().clamp(max=255).to(torch.uint8)
-        q8[:, :_HEADS, _KV_LORA:] = q_pe[:, :_HEADS].float().abs().clamp(max=255).to(torch.uint8)
+        roped.append(
+            dict(
+                q_pe_in_the_query=q_pe.data_ptr() == fused_q[:, :, _KV_LORA:].data_ptr()
+                and q_pe.stride() == fused_q.stride(),
+                q8_as_allocated=bool((q8 == _AS_ALLOCATED).all()),
+            )
+        )
+        q8[:, :, :_KV_LORA] = fused_q[:, :, :_KV_LORA].float().abs().clamp(max=255).to(torch.uint8)
+        q8[:, :, _KV_LORA:] = q_pe.float().abs().clamp(max=255).to(torch.uint8)
         cu_q.copy_(torch.arange(cu_q.numel(), dtype=torch.int32) * 3)
         cu_kv.copy_(torch.arange(cu_kv.numel(), dtype=torch.int32) * 5)
         counter.zero_()
         bmm1.fill_(0.5)
         bmm2.fill_(2.0)
 
-    def fake_predict(mla_, q, md, **kwargs):
+    def fake_predict(mla_, q, md, *, fork_event=None, **kwargs):
+        """``helix_mla_predict`` on a step the key-sharded merge serves: a prediction handed ``fork_event`` records
+        it behind its index logits."""
         calls.append(("predict", current_stream))
         assert q.shape[0] == _ROWS
         assert kwargs == dict(
             attention_input_type=modeling.AttentionInputType.generation_only,
             sparse_backend_args="args",
         )
+        handed.append(fork_event)
+        if fork_event is not None:
+            calls.append(("logits", current_stream))
+            fork_event.record()
+            calls.append(("top_k", current_stream))
         predictions.append((torch.arange(_ROWS * 2).view(_ROWS, 2), None))
         return predictions[-1]
 
@@ -235,6 +285,21 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
     mla._rope_generation = fake_rope
     mla._helix_value_exchange = fake_exchange
     mla._value_projection = fake_value_projection
+    rope_generation_buffers = mla._rope_generation_buffers
+    padded_q_pe = mla._padded_q_pe
+
+    def marked_rope_generation_buffers(md, num_tokens, device):
+        """The chain's buffers, the FP8 query marked: a fill of any part of it before the kernel shows."""
+        rope = rope_generation_buffers(md, num_tokens, device)
+        rope.q8.fill_(_AS_ALLOCATED)
+        return rope
+
+    def counted_padded_q_pe(q_pe):
+        calls.append(("padded_q_pe", current_stream))
+        return padded_q_pe(q_pe)
+
+    mla._rope_generation_buffers = marked_rope_generation_buffers
+    mla._padded_q_pe = counted_padded_q_pe
     monkeypatch.setattr(modeling, "k31_low_m_linear", fake_low_m_linear)
     monkeypatch.setattr(modeling, "bmm_out", fake_bmm_out)
     monkeypatch.setattr(modeling, "helix_mla_predict", fake_predict)
@@ -283,11 +348,20 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
     assert exchanged[0]["step"] is step and exchanged[0]["output"] is beside
     # The query chain runs beside it and is joined before the attention call.
     _order(calls, ("q_b", side), ("absorb", side), ("rope", side), ("attention", "main"))
+    # The chain pads without a buffer or a fill of its own: the kernel takes q_pe from the RoPE columns of the
+    # query, and the FP8 query as allocated (the kernel writes every head of it).
+    assert roped == [dict(q_pe_in_the_query=True, q8_as_allocated=True)]
+    assert "padded_q_pe" not in {name for name, _ in calls}
     if multi_stream:
+        # The prediction records the fork, once, behind its index logits: the chain's q_b, which would queue with
+        # them, starts there and runs beside the Top-K.
+        assert handed == [mla.ln_events[0]] and mla.ln_events[0].count == 1
         _order(
             calls,
-            ("fork1_record", "main"),
             ("predict", "main"),
+            ("logits", "main"),
+            ("fork1_record", "main"),
+            ("top_k", "main"),
             ("fork1_wait", "aux"),
             ("q_b", "aux"),
             ("rope", "aux"),
@@ -296,6 +370,8 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
             ("attention", "main"),
         )
     else:
+        # No fork: the prediction is handed no event and records none.
+        assert handed == [None]
         assert not any(name.endswith(("_record", "_wait")) for name, _ in calls)
 
     # The one-stream path (no rows under the cap) on the q that Op 2 then projects: the attention call predicts
@@ -307,6 +383,9 @@ def test_generation_runs_the_query_chain_beside_the_indexer(
     _order(calls, ("absorb", "main"), ("rope", "main"), ("attention", "main"), ("predict", "main"))
     _order(calls, ("predict", "main"), ("exchange", "main"))
     ended_as_the_step_ends()
+    # The one-stream path pads q_pe in a buffer of its own.
+    _order(calls, ("padded_q_pe", "main"), ("rope", "main"))
+    assert roped[1:] == [dict(q_pe_in_the_query=False, q8_as_allocated=False)]
     ahead, inside = seen
     assert ahead.keys() == inside.keys()
     for name in ahead:

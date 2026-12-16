@@ -12,9 +12,11 @@ import torch
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
+from tensorrt_llm._torch.pyexecutor.device_copy import CHECK_ENV
 from tensorrt_llm._torch.pyexecutor.h2d_cache import H2DSkipCache, copy_h2d_if_changed
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
+from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpeculativeDecodingMode
 
 
@@ -38,6 +40,12 @@ _SLEEP_CYCLES = 1_000_000_000
 
 def _device():
     return torch.device("cuda", torch.cuda.current_device())
+
+
+@pytest.fixture(autouse=True)
+def _check_mode_off(monkeypatch):
+    # The tests here turn check mode on where they test it (a launch can turn it on for every pack built).
+    monkeypatch.setattr(step_inputs, "CHECK_MODE", False)
 
 
 @pytest.fixture
@@ -599,6 +607,360 @@ def test_spec_batch_slot_ids_join_a_pack_issued_after_prepare() -> None:
 
     assert metadata.batch_slot_ids[:3].tolist() == slots
     assert metadata.batch_slot_ids[3:].tolist() == [-1] * 5
+
+
+def test_a_slot_scatter_is_left_to_the_caller_without_a_pack_issued_after_prepare(
+    pack: StepInputPack,
+) -> None:
+    """Only an open pack issued after input preparation takes ``index_copy_metadata_``."""
+    dst = _zeros(4, dtype=torch.long)
+    values = _host([7, 9], dtype=torch.long)
+
+    with step_inputs.active(None):
+        assert not step_inputs.index_copy_metadata_(dst, (1, 3), values)
+    assert not step_inputs.index_copy_metadata_(dst, (1, 3), values)  # the stock pack, closed
+    step_inputs.begin()
+    assert not step_inputs.index_copy_metadata_(dst, (1, 3), values)  # the stock pack, open
+    assert pack.open and pack.h2d == []
+    with step_inputs.active(_PackIssuedAfterPrepare(_device())):
+        assert not step_inputs.index_copy_metadata_(dst, (1, 3), values)  # closed
+    torch.cuda.synchronize()
+
+    assert dst.tolist() == [0, 0, 0, 0]
+
+
+def test_a_slot_scatter_joins_a_pack_issued_after_prepare() -> None:
+    step_pack = _PackIssuedAfterPrepare(_device())
+    dst = torch.arange(10, 16, dtype=torch.long, device="cuda")
+    expected = dst.clone().index_copy_(
+        0,
+        torch.tensor([4, 0, 3], device="cuda"),
+        torch.tensor([7, 8, 9], device="cuda"),
+    )
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        assert step_inputs.index_copy_metadata_(dst, (4, 0, 3), _host([7, 8, 9], dtype=torch.long))
+        # One staged copy of one element per slot.
+        assert [(dst_ptr - dst.data_ptr(), nbytes) for dst_ptr, _, nbytes in step_pack.h2d] == [
+            (32, 8),
+            (0, 8),
+            (24, 8),
+        ]
+        torch.cuda.synchronize()
+        assert dst.tolist() == [10, 11, 12, 13, 14, 15]
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert torch.equal(dst, expected)
+
+
+@pytest.mark.parametrize("parallel_scatter", [False, True])
+def test_slot_scatters_of_one_slot_land_in_call_order(parallel_scatter: bool) -> None:
+    """A slot written twice in one pack ends at its last value, as two ``index_copy_`` calls leave it."""
+    step_pack = _PackIssuedAfterPrepare(_device(), parallel_scatter=parallel_scatter)
+    dst = _zeros(4, dtype=torch.long)
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        assert step_inputs.index_copy_metadata_(dst, (2,), _host([5], dtype=torch.long))
+        assert step_inputs.index_copy_metadata_(dst, (1, 2), _host([6, 7], dtype=torch.long))
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert dst.tolist() == [0, 6, 7, 0]
+
+
+def test_a_slot_scatter_the_pack_cannot_take_is_left_to_the_caller() -> None:
+    step_pack = _PackIssuedAfterPrepare(_device())
+    count = StepInputPack.MAX_DESC + 1
+    dst = _zeros(count, dtype=torch.long)
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        # More slots than descriptors, a destination that is not addressed by slot, and a value count that
+        # does not match the slots.
+        assert not step_inputs.index_copy_metadata_(dst, tuple(range(count)), torch.arange(count))
+        assert not step_inputs.index_copy_metadata_(
+            _zeros(2, 2, dtype=torch.long), (0,), _host([1], dtype=torch.long)
+        )
+        assert not step_inputs.index_copy_metadata_(dst, (0, 1), _host([1], dtype=torch.long))
+        assert step_pack.open and step_pack.h2d == [] and step_pack.used == step_pack.data_start
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert not dst.any()
+
+
+def test_a_slot_scatter_a_nearly_full_pack_cannot_take_lands_after_the_staged_copies() -> None:
+    """A slot's staged reset must not land after the value the caller scatters directly: the pack that cannot take
+    the slots is issued first, as ``copy_`` does for a copy it cannot stage."""
+    step_pack = _PackIssuedAfterPrepare(_device())
+    slots = tuple(range(8))
+    dst = torch.full((len(slots),), -1, dtype=torch.long, device="cuda")
+    # The fillers and the resets leave two descriptors.
+    filler = _zeros(StepInputPack.MAX_DESC - len(slots) - 2, dtype=torch.long)
+    values = _host([10 + slot for slot in slots], dtype=torch.long)
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        for i in range(filler.numel()):
+            step_inputs.copy_metadata_(filler[i : i + 1], _host([i + 1], dtype=torch.long))
+        for slot in slots:
+            assert step_inputs.index_copy_metadata_(dst, (slot,), _host([0], dtype=torch.long))
+        assert len(step_pack.h2d) == StepInputPack.MAX_DESC - 2 and step_pack.parity == 0
+        # One write of every slot needs eight descriptors.
+        assert not step_inputs.index_copy_metadata_(dst, slots, values)
+        # The pack was issued and reopened empty; the caller's scatter follows it on the stream.
+        assert step_pack.open and step_pack.h2d == [] and step_pack.parity == 1
+        dst.index_copy_(0, torch.tensor(slots, device="cuda"), values.to("cuda"))
+        # The copies after it pack again.
+        assert step_inputs.index_copy_metadata_(dst, (3,), _host([77], dtype=torch.long))
+        assert len(step_pack.h2d) == 1
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert dst.tolist() == [10, 11, 12, 77, 14, 15, 16, 17]
+    assert filler.tolist() == list(range(1, filler.numel() + 1))
+
+
+def test_dflash_slot_lengths_keep_their_order_when_the_pack_cannot_take_them() -> None:
+    """Many requests bound in one step: each slot's reset is staged (its length and its base pages), then one call
+    writes the restored lengths of all slots, which the descriptors that remain cannot take."""
+    count = 100
+    assert 2 * count < StepInputPack.MAX_DESC < 3 * count
+    restored = {slot: 1000 + slot for slot in range(count)}
+
+    def worker() -> SimpleNamespace:
+        return SimpleNamespace(
+            _ctx_len=torch.full((count,), 7, dtype=torch.long, device="cuda"),
+            _ctx_len_host=[7] * count,
+            _ctx_base_pages=torch.full((count,), 3, dtype=torch.long, device="cuda"),
+            _ctx_base_host=[3] * count,
+        )
+
+    def write(target: SimpleNamespace) -> None:
+        for slot in range(count):
+            DFlashWorker._write_ctx_len(target, {slot: 0})
+        DFlashWorker._write_ctx_len(target, restored, dict.fromkeys(restored, 5))
+
+    plain = worker()
+    write(plain)
+    torch.cuda.synchronize()
+    assert plain._ctx_len.tolist() == list(restored.values())
+    assert plain._ctx_base_pages.tolist() == [5] * count
+
+    packed = worker()
+    step_pack = _PackIssuedAfterPrepare(_device())
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        write(packed)
+        # The resets were issued ahead of the lengths' direct scatter; the base pages fit the reopened pack.
+        assert step_pack.parity == 1 and len(step_pack.h2d) == count
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert torch.equal(packed._ctx_len, plain._ctx_len)
+    assert torch.equal(packed._ctx_base_pages, plain._ctx_base_pages)
+    assert packed._ctx_len_host == plain._ctx_len_host
+    assert packed._ctx_base_host == plain._ctx_base_host
+
+
+def test_dflash_slot_lengths_join_a_pack_issued_after_prepare() -> None:
+    def worker() -> SimpleNamespace:
+        return SimpleNamespace(
+            _ctx_len=torch.arange(10, 15, dtype=torch.long, device="cuda"),
+            _ctx_len_host=[10, 11, 12, 13, 14],
+            _ctx_base_pages=torch.arange(20, 25, dtype=torch.long, device="cuda"),
+            _ctx_base_host=[20, 21, 22, 23, 24],
+        )
+
+    def write(target: SimpleNamespace) -> None:
+        # A slot reset to length 0 drops its base pages as well.
+        DFlashWorker._write_ctx_len(target, {3: 0, 1: 40}, {1: 2, 4: 6})
+        DFlashWorker._write_ctx_len(target, {4: 9})
+
+    plain = worker()
+    write(plain)
+    torch.cuda.synchronize()
+    assert plain._ctx_len.tolist() == [10, 40, 12, 0, 9]
+    assert plain._ctx_base_pages.tolist() == [20, 2, 22, 0, 6]
+
+    packed = worker()
+    step_pack = _PackIssuedAfterPrepare(_device())
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        write(packed)
+        # Two lengths and three base pages, then one length: one staged copy per slot, nothing copied yet.
+        assert len(step_pack.h2d) == 6
+        torch.cuda.synchronize()
+        assert packed._ctx_len.tolist() == [10, 11, 12, 13, 14]
+        assert packed._ctx_base_pages.tolist() == [20, 21, 22, 23, 24]
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert torch.equal(packed._ctx_len, plain._ctx_len)
+    assert torch.equal(packed._ctx_base_pages, plain._ctx_base_pages)
+    assert packed._ctx_len_host == plain._ctx_len_host
+    assert packed._ctx_base_host == plain._ctx_base_host
+
+
+def test_flush_metadata_issues_a_pack_issued_after_prepare_and_keeps_it_open() -> None:
+    step_pack = _PackIssuedAfterPrepare(_device())
+    first, second = _zeros(3), _zeros(3)
+
+    with step_inputs.active(step_pack):
+        step_inputs.flush_metadata()  # closed: nothing happens
+        assert not step_pack.open
+        step_inputs.begin()
+        step_inputs.flush_metadata()  # empty: nothing is issued
+        assert step_pack.open and step_pack.parity == 0
+        step_inputs.copy_metadata_(first, _host([1, 2, 3]))
+        step_inputs.flush_metadata()
+        assert step_pack.open and step_pack.h2d == [] and step_pack.parity == 1
+        # Device work that follows reads the step's values.
+        assert (first + 1).tolist() == [2, 3, 4]
+        # The copies after it pack again.
+        step_inputs.copy_metadata_(second, _host([4, 5, 6]))
+        torch.cuda.synchronize()
+        assert second.tolist() == [0, 0, 0]
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert second.tolist() == [4, 5, 6]
+
+
+def test_flush_metadata_leaves_the_stock_pack_alone(pack: StepInputPack) -> None:
+    """The stock pack is issued at the replay; a reader of one of its destinations is not a ``copy_`` site."""
+    dst = _zeros(3)
+
+    step_inputs.begin()
+    step_inputs.copy_(dst, _host([1, 2, 3]))
+    step_inputs.flush_metadata()
+    assert pack.open and len(pack.h2d) == 1
+    torch.cuda.synchronize()
+    assert dst.tolist() == [0, 0, 0]
+    step_inputs.flush()
+    torch.cuda.synchronize()
+    assert dst.tolist() == [1, 2, 3]
+    with step_inputs.active(None):
+        step_inputs.flush_metadata()
+
+
+# ---------------------------------------------------------------------------
+# Check mode of a pack issued after input preparation
+# ---------------------------------------------------------------------------
+
+
+def _checked_pack(monkeypatch: pytest.MonkeyPatch) -> StepInputPack:
+    monkeypatch.setattr(step_inputs, "CHECK_MODE", True)
+    return _PackIssuedAfterPrepare(_device())
+
+
+def test_check_mode_is_for_a_pack_issued_after_prepare_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not _PackIssuedAfterPrepare(_device()).check
+    monkeypatch.setattr(step_inputs, "CHECK_MODE", True)
+    assert _PackIssuedAfterPrepare(_device()).check
+    assert _PackIssuedAfterPrepare(_device(), parallel_scatter=True).check
+    assert not StepInputPack(_device()).check
+
+
+def test_check_mode_poisons_a_staged_destination_until_the_issue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step_pack = _checked_pack(monkeypatch)
+    dst = _zeros(3)
+    slots = torch.arange(4, dtype=torch.long, device="cuda")
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        step_inputs.copy_metadata_(dst, _host([1, 2, 3]))
+        assert step_inputs.index_copy_metadata_(slots, (2,), _host([9], dtype=torch.long))
+        torch.cuda.synchronize()
+        # An early reader sees the poison instead of the previous step's values; the other slots keep theirs.
+        assert bool(dst.view(torch.uint8).eq(0xA5).all())
+        assert bool(slots[2:3].view(torch.uint8).eq(0xA5).all())
+        assert slots[[0, 1, 3]].tolist() == [0, 1, 3]
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert dst.tolist() == [1, 2, 3]
+    assert slots.tolist() == [0, 1, 9, 3]
+
+
+@pytest.mark.parametrize("staged", ["copy", "slot"])
+def test_check_mode_raises_when_a_staged_destination_is_written_before_the_issue(
+    monkeypatch: pytest.MonkeyPatch, staged: str
+) -> None:
+    step_pack = _checked_pack(monkeypatch)
+    dst = _zeros(4, dtype=torch.long)
+
+    def stage() -> None:
+        if staged == "copy":
+            step_inputs.copy_metadata_(dst, _host([1, 2, 3, 4], dtype=torch.long))
+        else:
+            assert step_inputs.index_copy_metadata_(dst, (1, 2), _host([2, 3], dtype=torch.long))
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        stage()
+        dst[1] = 7
+        with pytest.raises(RuntimeError, match=rf"{CHECK_ENV}: .*was written between the copy"):
+            step_inputs.flush()
+        step_inputs.discard()
+        # The same writer behind flush_metadata passes.
+        step_inputs.begin()
+        stage()
+        step_inputs.flush_metadata()
+        dst[1] = 7
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert dst[1:3].tolist() == [7, 3]
+
+
+def test_expect_issued_raises_while_a_staged_copy_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    step_pack = _checked_pack(monkeypatch)
+    table = _zeros(6)
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        step_inputs.copy_metadata_(table[2:4], _host([1, 2]))
+        with pytest.raises(RuntimeError, match=rf"{CHECK_ENV}: device work reads a buffer"):
+            step_inputs.expect_issued(table)
+        with pytest.raises(RuntimeError, match=CHECK_ENV):
+            step_inputs.expect_issued(_zeros(1), table[3:5])
+        # Bytes that no staged copy writes are fine.
+        step_inputs.expect_issued(table[:2], table[4:], _zeros(4))
+        step_inputs.flush_metadata()
+        step_inputs.expect_issued(table)
+        assert table.tolist() == [0, 0, 1, 2, 0, 0]
+        step_inputs.flush()
+        # Nothing is staged in a closed pack.
+        step_inputs.expect_issued(table)
+    # Nor without a pack.
+    step_inputs.expect_issued(table)
+
+
+def test_expect_issued_passes_in_a_pack_that_is_not_checked(
+    monkeypatch: pytest.MonkeyPatch, pack: StepInputPack
+) -> None:
+    monkeypatch.setattr(step_inputs, "CHECK_MODE", True)
+    dst = _zeros(2)
+
+    step_inputs.begin()
+    step_inputs.copy_(dst, _host([1, 2]))
+    step_inputs.expect_issued(dst)
+    assert not pack.check and pack.poisoned == []
+
+
+def test_expect_issued_raises_outside_check_mode() -> None:
+    with pytest.raises(RuntimeError, match=rf"expect_issued is a {CHECK_ENV} assertion"):
+        step_inputs.expect_issued(_zeros(1))
 
 
 def test_skip_cache_copies_join_the_active_pack(pack):

@@ -4,7 +4,7 @@
 1 x CP 8, with the routed experts split over the ranks as MoE TP8 x EP1, TP4 x EP2 or TP2 x EP4).
 
 Routing (``routing.py``, ``_SM103_HELIX8_LAYOUTS``) sends SM 10.3 Helix deployments at these layouts with an FP8 latent
-KV cache, FP8 index keys and a drafter (DFlash2 or standalone DSpark) here; every other admitted Helix deployment runs
+KV cache, FP8 or FP4 index keys and a drafter (DFlash2 or standalone DSpark) here; every other admitted Helix one runs
 the general target (``kimi_k31_pro_mxfp4__sm_10x__default``). The model puts the code of two targets together. The
 causal LM builds every layer but the MLA attention on the repurposed mapping (the CP ranks become TP ranks), which is
 the TEP8 layout of the attention-TP perf target (``kimi_k31_pro_mxfp4__sm_103__tep``): the KDA layers, the MoE, the
@@ -41,9 +41,9 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
 `kernels/<category>/`):
 * attention residuals: the family PDL mixes (`ops/norm/attn_res_rmsnorm`, `attn_res_add_rmsnorm`), the engine's
   persistent mix, the mix that takes the fused MoE tail's output from its mailbox
-  (`ops/norm/attn_res_mailbox_add_rmsnorm`), and for the KDA layers and the dense MLP the output projection with its
-  all-reduce as one push chain over the MNNVL workspace, finished in the next mix (`ops/comm/oproj_allreduce_push`,
-  `ops/norm/oproj_push_attn_res_add_rmsnorm`);
+  (`ops/norm/attn_res_mailbox_add_rmsnorm`), and for the KDA and MLA layers and the dense MLP the output projection
+  with its all-reduce as one push chain over the MNNVL workspace, finished in the next mix
+  (`ops/comm/oproj_allreduce_push`, `ops/norm/oproj_push_attn_res_add_rmsnorm`);
 * the decode and verify BF16 projections of the KDA layers, the MoE and the dense MLP on the low-M GEMM plans of the
   TEP8 layout (`ops/gemm/low_m_plans`, `low_m_linear`);
 * KDA: the gate projection of a few verify rows in one launch (`ops/ssm/kda_fab_proj`), the FP32 verify recurrence
@@ -55,38 +55,45 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
   projection with a multicast all-gather); above the front's rows the one-launch MoE head (`ops/moe/moe_head_gemm`)
   or the head sharded over the TP group (`ops/moe/moe_head_shard`), the CuTe DSL W4A8 grouped GEMMs
   (`ops/moe/w4a8_moe_cute`), and stream priorities that keep the routed critical path ahead of the shared expert;
+* MLA: the token-wise projections of the layer input on one packed weight (`ops/attention/dsa_packed_proj`:
+  [q_a | kv_a | k_pe | wk | weights_proj | g_proj], packed by `weights.py` after the load), on the TEP8 layout's
+  low-M plan;
 * MLA decode: the query chain beside the indexer. A generation step of up to 384 rows leaves the `q_b` projection to
   the attention op (`DeferredQB`), which runs it with the W_UK absorption and the generation RoPE on the auxiliary
   stream while the calling stream predicts the step's Top-K (`helix_mla_predict`: the indexer logits, this rank's
-  Top-K and the CP merge); the attention call takes that prediction, and the CP combine or the value exchange
-  follows as on one stream;
+  Top-K and the CP merge), from the launch of the indexer logits on where the key-sharded merge serves the step;
+  the attention call takes that prediction, and the CP combine or the value exchange follows as on one stream;
+* DSpark, with `TRTLLM_K31_DSPARK_TP_FUSIONS=1` only: two kernels of that target's drafter, the BF16 push GEMM and
+  the finish kernel with the residual add and the RMSNorm (`ops/spec/dspark_push_add_rmsnorm`), under the family's
+  drafter;
 * the eager forward on one large chunk of the interpreter's data stack (`run_on_large_datastack_chunk`).
 
 **What it runs from the general target:**
 * MLA: `K31MLARuntime` over `K31GatedMLA`, which attends through the engine's DSA attention backend
   (`create_helix_attention`) with the family DSA graph ops, the key-sharded decode Top-K and the CP combine
   (`helix_mla_partials`, `helix_mla_combine`), then the output gate, the row-parallel `o_proj` over the TP x CP group
-  and the all-reduce; a generation-only step of up to 24 rows runs the CP exchange, the combine and the V
-  up-projection as one kernel per rank instead (`ops/attention/helix_value`);
+  and the all-reduce; a generation-only step of up to 24 rows (or the row limit of
+  `TRTLLM_K31_HELIX_VALUE_MAX_ROWS`) runs the CP exchange, the combine and the V up-projection as one kernel per
+  rank instead (`ops/attention/helix_value`);
 * DFlash2: the drafter (`DraftModel`), its context latents page-sharded over the CP ranks in the KV cache manager's
   unified draft cache, and the worker that manages them (`K31HelixDFlashWorker` over `K31DFlashWorker`);
 * DSpark: the family's GQA drafter (`ops/spec/dspark_drafter`) with its context rows page-sharded over the CP ranks in
   the same cache (`dspark_helix_mapping`), under that worker with the DSpark head policies (`K31HelixDSparkWorker`).
 
 **Not on this target** (parts of the attention-TP perf target that belong to its MLA attention, its drafter or its
-cache manager): the packed MLA input projection, the token-sharded sparse MLA prefill, the query chain beside the
-indexer, the GVR decode Top-K's early release, the MLA `o_proj` push chain, the drafter and worker kernels of that
-target (the vocab-parallel logits gather among them), its standalone DSpark drafter (the engine's GQA drafter over
-the separate draft KV cache, with its kernels) and sharded cold pages. Sequence-parallel prefill is kept in the code
-and switched off.
+cache manager): the token-sharded sparse MLA prefill, the GVR decode Top-K's early release, the drafter and worker
+kernels of that target (the vocab-parallel logits gather among them), its standalone DSpark drafter (the engine's
+GQA drafter over the separate draft KV cache) with its kernels, the two listed above aside, and sharded cold pages.
+Sequence-parallel prefill is kept in the code and switched off.
 
 **Shared with the family.** The family's top level holds routing (`routing.py`), the config and the engine hooks
 (`config.py`), the input processor (`input_processor.py`), and the ops and kernels the targets call
 (`ops/<category>/`, `kernels/<category>/`): among them the DSA attention, metadata, indexer and graph ops and the
 Helix support (`ops/attention/`), the routed experts (`ops/moe/routed_experts`), the hybrid KDA (+ DSA index-key)
 cache managers (`ops/ssm/`), the DFlash2 selection, sampling, verification, ring and draft-page ops (`ops/spec/`) and
-the standalone DSpark drafter with its config reader, worker policies and window attention (`ops/spec/dspark_drafter`,
-`dspark_config`, `dspark_worker`, `ops/attention/dspark_window`).
+the standalone DSpark drafter with its config reader, worker policies, window attention and fused row-parallel
+projections (`ops/spec/dspark_drafter`, `dspark_config`, `dspark_worker`, `ops/attention/dspark_window`,
+`ops/spec/dspark_push_add_rmsnorm`).
 
 **Code layout.** `modeling.py` holds the whole model: the KDA layer, the MLA attention, the MoE, the decoder layer,
 the text model and causal LM, the DFlash2 drafter and its workers (`K31DFlashWorker` over the engine's `DFlashWorker`,
@@ -100,12 +107,15 @@ heads. The target's own ops live under `ops/<category>/`, their kernels under `k
 shape with a `dsa_config` and the MXFP4 checkpoint, DSA, an FP8 latent KV cache, KV cache manager V2, beam width 1, no
 KV pool rebalance, 32-, 64- or 128-token pages, the TRTLLM MoE backend, the Python NIXL transceiver for disaggregated
 serving, no block reuse under Helix), sm_103, Helix with TP 1 and CP 8 without attention DP, one of the MoE splits
-above, FP8 index keys and a drafter: DFlash2, or standalone DSpark under the general target's DSpark rules
+above, FP8 or FP4 index keys and a drafter: DFlash2, or standalone DSpark under the general target's DSpark rules
 (`_dspark_mismatch`). Construction refuses a mapping without Helix and speculative decoding other than DFlash and
 standalone DSpark, and checks the MoE backend the engine resolved.
 
 **KV dtypes.** The MLA latent cache is FP8 (per-tensor E4M3, scale 1; `kv_cache_config.dtype: fp8`); the index keys
-are FP8 with a per-128 UE8M0 scale in a V2 extra buffer; the KDA states are FP32.
+are FP8 with a per-128 UE8M0 scale, or FP4 (MXFP4, `sparse_attention_config.indexer_k_dtype: fp4`) with a per-32
+UE8M0 scale, in a V2 extra buffer; the KDA states are FP32. The key-sharded decode Top-K scores a request's verify
+rows as one tile of the paged logits: up to 8 rows over FP8 keys and 7 over FP4 keys (a wider window keeps the
+all-gather merge).
 
 **Speculative decoding: DFlash2.** One-engine DFlash with the DFlash2 MLA drafter (`DraftModel`: 5 MLA layers over the
 target's hidden states at layers 7, 23, 51, 67, 83, 91, block convolutions, a low-rank candidate selector over the
@@ -127,8 +137,115 @@ Q / K norm and rotation in FP32, each rank's FP32 attention over its pages in on
 the chain of torch kernels), and the ranks' partials exchanged by head shard and merged as the MLA layers' are
 (`ops/attention/dspark_window`). None of this target's GEMM plans serve the drafter.
 
+**Opt-in: fused drafter projections.** `TRTLLM_K31_DSPARK_TP_FUSIONS=1` (off unless set to 1) runs the DSpark drafter's
+row-parallel projections with their all-reduce and the norm after it in two kernel launches each
+(`ops/spec/dspark_push_add_rmsnorm`: a push GEMM into the group's MNNVL workspace and a finish kernel). `o_proj`
+and the MLP down projection: two launches instead of the three of the projection, its all-reduce and the fused add
+and norm. `fc` with `hidden_norm`: the whole projection and its norm are two launches and no all-reduce; with the
+switch each rank projects its eighth of the feature columns and the group's all-reduce applies the norm, which is
+still two launches, with a collective that the whole `fc` does not have and a copy of the rank's columns kept
+beside the whole weight (64 MB per rank). Its outputs differ from the launches it replaces. The kernels compile at
+load, which also decides the row counts that are fused (up to 192 rows that the push GEMM has a tactic for); a step
+is fused by its row count alone, the same on every rank, and any other call runs as without the switch. The
+kernels a step runs follow its row count, so with the switch on a request's draft depends on how many rows share
+its step.
+
+**Opt-in: MXFP8 drafter projections.** Five switches, one per large projection of the DSpark drafter so that each can
+be set alone, each `<rows>` and off when unset or 0: `TRTLLM_K31_DSPARK_FC_MXFP8_MAX_ROWS` (`fc` over the captured
+target features), `TRTLLM_K31_DSPARK_CTX_KV_MXFP8_MAX_ROWS` (the context rows' [K | V] stack),
+`TRTLLM_K31_DSPARK_QKV_MXFP8_MAX_ROWS` (each layer's stacked [q | k | v] projection of the block decode, the one the
+one-launch norm and RoPE reads), `TRTLLM_K31_DSPARK_DOWN_MXFP8_MAX_ROWS` (each layer's MLP down projection, 40 rows
+at most; its all-reduce is unchanged) and `TRTLLM_K31_DSPARK_HEAD_MXFP8_MAX_ROWS` (the draft head: this rank's shard
+of the target's LM head, for the drafted block's logits of greedy drafts only; a step that samples its drafts keeps
+the BF16 head, and the copy is then not read). A call of up to that many rows runs on an MXFP8 copy of
+the weight, quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection
+(`K31DSparkDraftModel`'s `mxfp8_max_rows`). The outputs differ from the BF16 projections', so the drafts do; the
+target's logits and its verification read no copy. Larger calls keep the BF16 weights, which stay resident: the copies
+add 265 MB (`fc`), 76 MB (the context stack), 303 MB ([q | k | v], 5 layers), 66 MB (MLP down, 5 layers) and 151 MB
+(the head) per rank, 0.86 GB with all five. The projection's kernels for those rows compile at load; where they do not
+serve a weight (`TRTLLM_K31_MXFP8_LOWM=0`) the drafter keeps no copy of it and its BF16 call. `fc` and the MLP down
+projection get no copy where `TRTLLM_K31_DSPARK_TP_FUSIONS=1` fuses them: the two forms are of the one weight, and a
+call takes one of them.
+
+**Opt-in: one-launch drafter MLP gate / up.** `TRTLLM_K31_DSPARK_GATE_UP_SILU_KERNEL=1` (off unless set to 1) runs
+each drafter layer's MLP gate / up projection and its SiLU-and-multiply in one kernel launch
+(`kernels/gemm/splitk_chunked`) at block decodes of up to 64 rows, instead of the projection and the activation. The
+weights stay BF16; the kernel applies the activation to the FP32 sums, which the projection rounds to BF16 first, so
+its outputs differ from theirs. It reads the [gate | up] rows in the order of its tiles: a reordered copy of each
+layer's weight is kept beside it (51 MB per layer, 257 MB per rank). The kernel compiles at load, and any other call
+runs the projection and the activation. The switch is this drafter's own: `TRTLLM_K31_DSPARK_FUSED_GATE_UP_SILU`,
+which is on unless set to 0, belongs to the tuned TEP and DEP targets' drafters and does nothing here, so that this
+target launches what it did, and keeps no reordered weights, until the switch above is set.
+
+**Opt-in: MXFP8 KDA projections.** `TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs the KDA
+[q | k | v | g] GEMM of decode and verify steps of up to that many projection rows on an MXFP8 copy of the weight,
+quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection (`ops/gemm/mxfp8_linear`).
+Its outputs differ from the BF16 projection's. Prefill, larger steps and every other attention weight stay BF16. The
+projection's kernels for those rows compile at load; where they do not serve the weight (`TRTLLM_K31_MXFP8_LOWM=0`)
+the layer keeps no copy and its BF16 calls. On that copy, the verify's GEMM at the row counts whose few-row tactic
+keeps a shallower weight ring than the kernel's shared memory holds (6 and 12 rows of this target's weight) runs the
+tactic with the deepest ring instead, which the neighbouring row counts run already: the same outputs bit for bit.
+`TRTLLM_K31_KDA_QKVG_MXFP8_DEEP_RING` (on unless set to 0, false, no or off) is its switch: off, the verify's GEMM
+keeps the kernel's own tactic at those rows, as the one-token decode's GEMM does either way.
+
+**Opt-in: MXFP8 attention output projections.** `TRTLLM_K31_OPROJ_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs
+the `o_proj` push chain of the KDA and MLA layers, at steps without a context request of up to that many rows that
+the MXFP8 push GEMM serves (128 at most), on an MXFP8 copy of the layer's `o_proj` weight, quantized from the BF16
+checkpoint weight at load: the push GEMM reads the copy and rounds its input rows to MXFP8, and the all-reduce and
+the residual-add mix that finish it are the BF16 chain's. Its outputs differ from the BF16 chain's. Every other
+`o_proj` call (a step with a context request: prefill and mixed steps; larger steps; calls the push chain does not
+serve) keeps the BF16 weight. The copy's push GEMMs and the chain's finish kernel compile at load; the residual-add
+mix is not the chain's own and compiles as for the BF16 chain, at the first call of each of its builds (for the
+batch sizes of a CUDA graph, in its warm-up).
+
+**Opt-in: MXFP8 MLA query projection.** `TRTLLM_K31_MLA_Q_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs the MLA
+`q_b` GEMM of generation-only steps of up to that many rows (the query chain beside the indexer) on an MXFP8 copy of
+the weight, quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection. Its outputs
+differ from the BF16 projection's. Steps with context rows, larger steps and the indexer's `wq_b` stay BF16. The
+projection's kernels for those rows compile at load; where they do not serve the weight (`TRTLLM_K31_MXFP8_LOWM=0`)
+the layer keeps no copy and its BF16 call.
+
+**Opt-in: MXFP8 MLA input projection.** `TRTLLM_K31_MLA_PACK_MXFP8_MAX_ROWS=<rows>` (off when unset or 0) runs the
+MLA layers' input projection, the one GEMM on the packed [q_a | kv_a | k_pe | wk | weights_proj | g_proj] weight, at
+steps without a context request of up to that many rows (160 at most, the switch's own bound below the kernels'
+256: the few-row kernel's 32 rows and four 32-row token tiles of the two-kernel tactic) on an MXFP8 copy of the
+packed weight, quantized from the BF16 checkpoint weight at load, through the family's MXFP8 projection. Every block
+of its output differs from the BF16 projection's: the query and key latents and the output gate, and the indexer's
+key, head weights and (through the normed q_a) query, so the keys a query selects can differ as well; the latents
+and index keys such a step appends to the caches are the copy's. Steps with a context request (prefill and mixed
+steps), larger steps and the calls that bypass the packed GEMM keep the BF16 weight. The projection's kernels for
+those rows compile at load; where they do not serve the weight (`TRTLLM_K31_MXFP8_LOWM=0`) or the layer's
+projections are not packed, the layer keeps no copy and its BF16 call, and the log names the switch and the reason.
+
+**Opt-in MXFP8 copies: cost.** A copy is kept beside its BF16 weight, which stays resident (prefill and the steps
+above the bound read it), so each switch adds memory on every rank. Kimi K3.1 Pro: [q | k | v | g], 45 MB per KDA
+layer (6144 x 7168 values and their scales), 3.1 GB over the 69 KDA layers; `o_proj`, 11 MB per attention layer
+(7168 x 1536), 1.1 GB over the 93 KDA and MLA layers; `q_b`, 29 MB per MLA layer (18432 x 1536), 0.7 GB over the 24
+MLA layers; the packed input projection, 28 MB per MLA layer (3808 x 7168), 0.7 GB over the 24 MLA layers; about
+5.6 GB with all four. A step takes the copy or the BF16 weight by its row count, so with a switch on a request's
+output depends on how many rows share its step.
+
+**Opt-in: row limit of the Helix value exchange.** `TRTLLM_K31_HELIX_VALUE_MAX_ROWS=<rows>` (the target's 24 rows
+when unset or 0) sets the generation rows up to which a generation-only step runs the CP exchange, the combine, the
+V up-projection and the output gate as one kernel per rank, from 1 to 96: the rows a launch of this group serves
+with its push-only blocks, and the rows that were measured. Any other value fails the model build. The kernel's
+outputs agree with the separate kernels' up to the rounding points, not bit for bit, so the limit decides which
+steps run on which arithmetic, and a request's output depends on how many rows share its step. The kernel, its
+compiled variants and the group's workspace are the same at every limit. Every rank of the CP group must hold the
+same limit: the ranks compare theirs before the first exchange, at an MLA layer's first generation call outside
+CUDA graph capture, and a group that differs fails there on every rank with the variable's name.
+
+**Deterministic attention kernels.** `FORCE_DETERMINISTIC=1` or `FORCE_ATTENTION_KERNEL_DETERMINISTIC=1` turns off
+the attention op's work splits that are sized by the batch. For the Helix sparse MLA the op's kernel selection still
+splits a row's kept keys over several blocks at a step of few rows and merges them in a second kernel, so a row's
+partial follows how many rows share its step. Under either setting the Helix generation calls of the MLA layers
+therefore hold that selection to one block per row (`SparseRuntimeParams.max_num_ctas_per_seq_kv = 1`): one kernel
+launch, whose partials agree with the split kernels' up to the rounding points, not bit for bit. A step of more
+rows than the selection splits runs the kernel it runs without the limit, and a call whose caller preset a limit
+keeps it. Without the settings, and in every context call, the calls are as before.
+
 **Out of scope:** every layout but Helix CP 8 (the attention-TP and attention-DP layouts have their own targets),
-sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents and FP4 index keys, pipeline parallelism, an EP load
+sm_107 and sm_100, the `nvfp4_ds_mla` KV cache, BF16 latents, pipeline parallelism, an EP load
 balancer, MoE backends other than TRTLLM, and speculative decoding other than DFlash2 and DSpark (DSpark confidence
 scheduling included)."""
 
@@ -142,7 +259,7 @@ import os
 import weakref
 from collections import deque
 from dataclasses import replace
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -169,6 +286,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PositionalEmbeddingParams,
     RopeParams,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_generation import (
@@ -224,6 +342,8 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_metadata 
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_packed_proj import (
     PACKED_GATE_OUT,
+    PACKED_HIDDEN_WEIGHT,
+    PackedHiddenGemm,
     packed_output_gate,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_params import (
@@ -243,6 +363,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import 
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_value import (
     helix_value_exchange,
+    helix_value_group_rows,
     helix_value_rows,
     helix_value_workspace,
 )
@@ -271,6 +392,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.common.multi_stream imp
     _record_stream,
     do_multi_stream,
     maybe_execute_in_parallel,
+    runs_in_parallel,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.common.step_contract import (
     check_step_contract,
@@ -290,6 +412,14 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import
     K31_LOW_M_PLAN_TEP16E2_SHARED,
     k31_low_m_plan,
     k31_low_m_shared_expert_plan,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.mxfp8_linear import (
+    MXFP8_LOWM_MAX_M,
+    mxfp8_deep_ring_tactics,
+    mxfp8_lowm_enabled,
+    mxfp8_prewarm_project,
+    mxfp8_project,
+    mxfp8_quantize_weight,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.dsv3_router_gemm_op import (
     dsv3_router_gemm_op,
@@ -385,8 +515,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config impo
     is_standalone_dspark,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_drafter import (
+    DSparkMxfp8Rows,
     K31DSparkDraftModel,
+    dspark_gate_up_silu_kernel_enabled,
     dspark_norm_rope_kernel_enabled,
+    dspark_tp_fusions_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_worker import (
     K31DSparkWorkerMixin,
@@ -460,7 +593,10 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.vision.moonvit_rope_2d 
     moonvit_rope_angles,
     moonvit_rope_table,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_RUNTIME_HOOKS
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+    K31_RUNTIME_HOOKS,
+    with_k31_step_input_pack,
+)
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     find_input_mm_embeds,
     get_multimodal_embeddings,
@@ -481,6 +617,7 @@ from tensorrt_llm._torch.speculative.dflash import (
 )
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker as _EngineDFlashWorker
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+from tensorrt_llm._torch.speculative.fused_accept import MAX_DRAFT_LEN
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm._torch.utils import AuxStreamType, get_per_request_prefill_cuda_graph_flag
@@ -495,7 +632,14 @@ from tensorrt_llm.quantization import QuantAlgo
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..kernels.common.bf16_embed_gather import bf16_embed_gather, can_use_bf16_embed_gather
-from ..ops.comm.oproj_allreduce_push import lamport_workspace, oproj_allreduce_push, push_serves
+from ..ops.comm.oproj_allreduce_push import (
+    MXFP8_PUSH_MAX_ROWS,
+    lamport_workspace,
+    mxfp8_push_serves_shape,
+    oproj_allreduce_push,
+    prewarm_mxfp8_push,
+    push_serves,
+)
 from ..ops.comm.seq_parallel_rows_mnnvl import MAX_RANKS as SP_MNNVL_MAX_RANKS
 from ..ops.comm.seq_parallel_rows_mnnvl import (
     reserve_sp_workspace,
@@ -571,6 +715,238 @@ if TYPE_CHECKING:
 #: Decode / verify steps of up to this many projection rows run the [f_a | b] -> f_b gate GEMMs on the auxiliary
 #: stream beside the [q | k | v | g] GEMM.
 KDA_BFA_MULTISTREAM_MAX_ROWS = 128
+
+#: Opt-in, off when unset or 0: decode / verify steps of up to this many projection rows (at most the MXFP8 low-M
+#: GEMM's row bound) run the [q | k | v | g] GEMM on an MXFP8 copy of the fused weight, quantized from the BF16
+#: checkpoint weight at load (``mxfp8_quantize_weight``), through the family's MXFP8 projection (``mxfp8_project``),
+#: which also rounds the input rows to MXFP8. The outputs differ from the BF16 projection's. Prefill and steps above
+#: the bound keep the BF16 weight, which stays resident beside the copy.
+ENV_KDA_QKVG_MXFP8_MAX_ROWS = "TRTLLM_K31_KDA_QKVG_MXFP8_MAX_ROWS"
+
+#: On unless 0, false, no or off, and only on that MXFP8 copy: the verify's [q | k | v | g] GEMM runs the few-row
+#: kernel's tactic with the deepest weight ring at the row counts whose own tactic keeps a shallower one
+#: (``mxfp8_deep_ring_tactics``): 6 and 12 rows of this target's weight, which then run the tactic of the row counts
+#: beside them. The outputs are the same bit for bit. Off, the verify's GEMM keeps the kernel's own tactic at every
+#: row count, as the one-token decode's GEMM does either way.
+ENV_KDA_QKVG_MXFP8_DEEP_RING = "TRTLLM_K31_KDA_QKVG_MXFP8_DEEP_RING"
+
+#: Opt-in, off when unset or 0: steps without a context request of up to this many o_proj rows (at most the MXFP8
+#: push GEMM's row bound) run the attention output projection's push chain (KDA and MLA ``o_proj`` with its
+#: all-reduce) on an MXFP8 copy of the layer's o_proj weight, quantized from the BF16 checkpoint weight at load
+#: (``mxfp8_quantize_weight``): the MXFP8 push GEMM, which also rounds the input rows to MXFP8, in place of the BF16
+#: one, with the same all-reduce finish. The outputs differ from the BF16 chain's. Every other o_proj call (a step
+#: with a context request, steps above the bound, calls the MXFP8 push chain does not serve) keeps the BF16 weight,
+#: which stays resident beside the copy.
+ENV_OPROJ_MXFP8_MAX_ROWS = "TRTLLM_K31_OPROJ_MXFP8_MAX_ROWS"
+
+#: Opt-in, off when unset or 0: generation-only steps of up to this many rows (at most the MXFP8 low-M GEMM's row
+#: bound) run the ``q_b`` GEMM of the query chain beside the indexer on an MXFP8 copy of ``q_b_proj``'s weight,
+#: quantized from the BF16 checkpoint weight at load (``mxfp8_quantize_weight``), through the family's MXFP8
+#: projection (``mxfp8_project``), which also rounds the input rows to MXFP8. The outputs differ from the BF16
+#: projection's. Steps with context rows and steps above the bound keep the BF16 weight, which stays resident
+#: beside the copy.
+ENV_MLA_Q_MXFP8_MAX_ROWS = "TRTLLM_K31_MLA_Q_MXFP8_MAX_ROWS"
+
+#: Opt-in, off when unset or 0: steps without a context request of up to this many rows (at most
+#: ``_MLA_PACK_MXFP8_MAX_ROWS``) run the MLA layers' input projection, the one GEMM on the packed
+#: [q_a | kv_a | k_pe | wk | weights_proj | g_proj] weight (``ops/attention/dsa_packed_proj``), on an MXFP8 copy of
+#: the packed weight, quantized from the BF16 checkpoint weight at load (``mxfp8_quantize_weight``), through the
+#: family's MXFP8 projection (``mxfp8_project``), which also rounds the input rows to MXFP8. Every block of the
+#: output differs from the BF16 projection's: the query and key latents, the output gate, and the indexer's key and
+#: head weights and (through the normed q_a) its query, so the keys a query selects can differ too. Steps with a
+#: context request and steps above the bound keep the BF16 weight, which stays resident beside the copy.
+ENV_MLA_PACK_MXFP8_MAX_ROWS = "TRTLLM_K31_MLA_PACK_MXFP8_MAX_ROWS"
+
+#: The largest row bound of ``ENV_MLA_PACK_MXFP8_MAX_ROWS``, the switch's own, below the row bound of the kernels
+#: that read the copy: the MXFP8 projection's few-row kernel (32 rows) and four 32-row token tiles of its two-kernel
+#: tactic (``kernels/gemm/mxfp8_lowm_gemm``), every variant of which the target's test compiles and runs on the
+#: packed shape. A larger step keeps the BF16 call.
+_MLA_PACK_MXFP8_MAX_ROWS = 160
+
+#: Opt-in, each off when unset or 0: the calls of up to this many rows of one of the DSpark drafter's large
+#: projections run on an MXFP8 copy of its weight, quantized from the BF16 checkpoint weight at load
+#: (``mxfp8_quantize_weight``), through the family's MXFP8 projection (``mxfp8_project``), which also rounds the input
+#: rows to MXFP8 (``K31DSparkDraftModel``'s ``mxfp8_max_rows``). In this order: ``fc`` over the captured target
+#: features, the context rows' [K | V] stack, each layer's stacked [q | k | v] projection of the block decode, each
+#: layer's MLP down projection (before its all-reduce) and the draft head (this rank's shard of the target's LM head,
+#: for the drafted block's logits only, and only where the worker takes greedy draft tokens from the shard: a step
+#: that samples its drafts keeps the BF16 head and does not read the copy). The outputs differ from the BF16
+#: projections', so the drafts do; the target's verification reads none of them. Calls above a bound keep the BF16
+#: weight, which stays resident beside the copy.
+ENV_DSPARK_FC_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_FC_MXFP8_MAX_ROWS"
+ENV_DSPARK_CTX_KV_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_CTX_KV_MXFP8_MAX_ROWS"
+ENV_DSPARK_QKV_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_QKV_MXFP8_MAX_ROWS"
+ENV_DSPARK_DOWN_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_DOWN_MXFP8_MAX_ROWS"
+ENV_DSPARK_HEAD_MXFP8_MAX_ROWS = "TRTLLM_K31_DSPARK_HEAD_MXFP8_MAX_ROWS"
+
+#: The largest row bound of the drafter's MLP down projection on its MXFP8 copy: a rank holds an eighth of the
+#: projection's input columns, and above these rows the BF16 GEMM of so narrow a weight is the faster call.
+DSPARK_DOWN_MXFP8_MAX_ROWS = 40
+
+#: The largest row bound each opt-in MXFP8 switch takes: the row bound of the kernels that read its copy, or fewer
+#: rows where the BF16 call is the faster one above them, or the switch's own bound below it
+#: (``_MLA_PACK_MXFP8_MAX_ROWS``).
+_MXFP8_SWITCH_MAX_ROWS = {
+    ENV_KDA_QKVG_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_OPROJ_MXFP8_MAX_ROWS: MXFP8_PUSH_MAX_ROWS,
+    ENV_MLA_Q_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_MLA_PACK_MXFP8_MAX_ROWS: _MLA_PACK_MXFP8_MAX_ROWS,
+    ENV_DSPARK_FC_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_DSPARK_CTX_KV_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_DSPARK_QKV_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+    ENV_DSPARK_DOWN_MXFP8_MAX_ROWS: DSPARK_DOWN_MXFP8_MAX_ROWS,
+    ENV_DSPARK_HEAD_MXFP8_MAX_ROWS: MXFP8_LOWM_MAX_M,
+}
+
+
+def _env_rows(name: str, lo: int, hi: int, zero: str = "off") -> int:
+    """The row bound the switch ``name`` asks for: 0 when unset, empty or 0 (``zero`` says what the switch then
+    does, for the error text), else a row count in ``lo..hi``. Any other value raises, naming the variable."""
+    raw = os.environ.get(name, "").strip()
+    if not raw or raw == "0":
+        return 0
+    try:
+        rows = int(raw)
+    except ValueError:
+        rows = lo - 1
+    if not lo <= rows <= hi:
+        raise ValueError(f"{name}={raw!r}: expected 0 ({zero}) or a row bound in {lo}..{hi}")
+    return rows
+
+
+def _mxfp8_switch_rows(env: str) -> int:
+    """The row bound the opt-in MXFP8 switch ``env`` asks for (``_env_rows``): 0 (off), or 1 to the switch's largest
+    bound."""
+    return _env_rows(env, 1, _MXFP8_SWITCH_MAX_ROWS[env])
+
+
+def _dspark_mxfp8_rows() -> DSparkMxfp8Rows:
+    """The row bounds the DSpark drafter's opt-in MXFP8 switches ask for, each projection's from its own switch:
+    all 0 (the drafter then builds no copy) unless one is set."""
+    return DSparkMxfp8Rows(
+        fc=_mxfp8_switch_rows(ENV_DSPARK_FC_MXFP8_MAX_ROWS),
+        context_kv=_mxfp8_switch_rows(ENV_DSPARK_CTX_KV_MXFP8_MAX_ROWS),
+        qkv=_mxfp8_switch_rows(ENV_DSPARK_QKV_MXFP8_MAX_ROWS),
+        down=_mxfp8_switch_rows(ENV_DSPARK_DOWN_MXFP8_MAX_ROWS),
+        head=_mxfp8_switch_rows(ENV_DSPARK_HEAD_MXFP8_MAX_ROWS),
+    )
+
+
+def _k31_mxfp8_projection_copy(
+    weight: torch.Tensor, max_rows: int, env: str, what: str, steps: str
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """The MXFP8 copy ``(values, scales)`` of a projection ``weight`` for the family's MXFP8 projection
+    (``mxfp8_project``) at 1 to ``max_rows`` rows, with that projection's few-row kernels compiled (here, not at the
+    first step of each row count). None where the switch ``env`` is off (``max_rows`` 0), the weight is not on a GPU,
+    or the few-row kernels do not serve the weight (``TRTLLM_K31_MXFP8_LOWM=0``, where the projection would quantize
+    the rows and run the general MXFP8 GEMM, with nothing compiled at load): the layer then keeps no copy, so its
+    calls are the BF16 ones, and a switch that is on says why in the log (``_k31_mxfp8_no_copy``)."""
+    if max_rows <= 0:
+        return None
+    if weight.device.type != "cuda":
+        why = "the weight is not on a GPU"
+    elif not mxfp8_lowm_enabled():
+        why = "the MXFP8 few-row kernels are off (TRTLLM_K31_MXFP8_LOWM=0)"
+    else:
+        values, scale = mxfp8_quantize_weight(weight)
+        if mxfp8_prewarm_project(values, scale, max_rows):
+            logger.info_once(
+                f"Kimi K3.1 {what} on an MXFP8 copy at up to {max_rows} {steps} rows ({env})",
+                key=f"k31_helix8_mxfp8_{env}",
+            )
+            return values, scale
+        why = "the MXFP8 few-row kernels do not serve the weight"
+    _k31_mxfp8_no_copy(env, max_rows, what, why)
+    return None
+
+
+def _k31_kda_qkvg_deep_ring_enabled() -> bool:
+    """Whether ``ENV_KDA_QKVG_MXFP8_DEEP_RING`` is on: unless it is set to 0, false, no or off."""
+    return os.environ.get(ENV_KDA_QKVG_MXFP8_DEEP_RING, "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _k31_kda_qkvg_deep_ring_tactics(
+    weight: Optional[torch.Tensor], scale: Optional[torch.Tensor], max_rows: int
+) -> Dict[int, Any]:
+    """The few-row tactics the KDA verify's [q | k | v | g] GEMM passes on its MXFP8 copy ``(weight, scale)``, by
+    row count (``mxfp8_deep_ring_tactics``, kernels compiled); a row count without one keeps the kernel's own.
+    Empty without a copy and with ``ENV_KDA_QKVG_MXFP8_DEEP_RING`` off."""
+    if weight is None or not _k31_kda_qkvg_deep_ring_enabled():
+        return {}
+    tactics = mxfp8_deep_ring_tactics(weight, scale, max_rows)
+    if tactics:
+        logger.info_once(
+            "Kimi K3.1 KDA: [q | k | v | g] on its MXFP8 copy with the deepest weight ring at "
+            f"{', '.join(map(str, tactics))} verify rows ({ENV_KDA_QKVG_MXFP8_DEEP_RING})",
+            key=f"k31_helix8_mxfp8_{ENV_KDA_QKVG_MXFP8_DEEP_RING}",
+        )
+    return tactics
+
+
+def _k31_mxfp8_no_copy(env: str, max_rows: int, what: str, why: str) -> None:
+    """Log, once per switch and reason, that the opt-in MXFP8 switch ``env`` is on (``max_rows`` rows) and ``what``
+    keeps its BF16 weight all the same, with the reason."""
+    logger.warning_once(
+        f"Kimi K3.1 {what} keeps the BF16 weight: {env}={max_rows} builds no MXFP8 copy ({why})",
+        key=f"k31_helix8_mxfp8_no_copy_{env}_{why}",
+    )
+
+
+class _K31OprojMxfp8(NamedTuple):
+    """The opt-in MXFP8 copy of an attention layer's o_proj weight (``ENV_OPROJ_MXFP8_MAX_ROWS``): its E4M3 values
+    and R128c4 scales, and the largest row count whose push chain runs on it."""
+
+    weight: torch.Tensor
+    scale: torch.Tensor
+    max_rows: int
+
+
+def _k31_oproj_mxfp8_copy(
+    weight: torch.Tensor, all_reduce: Optional[nn.Module], max_rows: int, what: str
+) -> Optional[_K31OprojMxfp8]:
+    """The MXFP8 copy of the o_proj ``weight`` whose push chain runs into ``all_reduce``, with the chain's push GEMMs
+    and finish kernel for 1 to ``max_rows`` rows compiled (here, not at the first step of each row count); None
+    where the switch is off (``max_rows`` 0) or the MXFP8 push chain does not serve the weight (no MNNVL group, no
+    push tactic for its shape, ``TRTLLM_K31_MXFP8_LOWM=0``), which is asked before the weight is quantized and
+    then keeps no copy."""
+    if (
+        max_rows <= 0
+        or all_reduce is None
+        or weight.device.type != "cuda"
+        or not mxfp8_push_serves_shape(weight.shape[0], weight.shape[1], all_reduce)
+    ):
+        return None
+    values, scale = mxfp8_quantize_weight(weight)
+    if not prewarm_mxfp8_push(values, scale, all_reduce, max_rows):
+        return None
+    logger.info_once(
+        f"Kimi K3.1 {what}: the o_proj push chain on an MXFP8 copy at up to {max_rows} rows "
+        f"({ENV_OPROJ_MXFP8_MAX_ROWS})",
+        key=f"k31_helix8_oproj_mxfp8_{what}",
+    )
+    return _K31OprojMxfp8(values, scale, max_rows)
+
+
+def _k31_oproj_mxfp8_serves(
+    copy: Optional[_K31OprojMxfp8],
+    rows: torch.Tensor,
+    all_reduce: Optional[nn.Module],
+    attn_metadata: AttentionMetadata,
+) -> bool:
+    """Whether the o_proj call of ``rows`` runs the push chain on the layer's MXFP8 ``copy``: in a step without a
+    context request (decode and verify rows only, the steps the other MXFP8 switches serve; a prefill or mixed step
+    keeps the BF16 weight for all of its rows), of up to the copy's row bound, that the push chain serves."""
+    return (
+        copy is not None
+        and attn_metadata.num_contexts == 0
+        and rows.shape[0] <= copy.max_rows
+        and push_serves(rows, copy.weight, all_reduce, copy.scale)
+    )
 
 
 def _weight_holder(*shape: int, dtype: torch.dtype) -> nn.Module:
@@ -696,9 +1072,22 @@ class K31KDALinearAttention(nn.Module):
     its all-reduce as one push chain where it serves; the [f_a | b] GEMM on the plan where it names the row count; the
     prefill through the segment-parallel chain (``k31_kda_prefill_segments``); the DFlash2 verify through the FP32
     recurrent verify ``k31_kda_verify_rec`` (PDL launch) where it serves, with the fused [f_a | b] -> f_b gate kernel
-    for verify batches of up to ``_REC_FAB_MAX_REQUESTS`` requests."""
+    for verify batches of up to ``_REC_FAB_MAX_REQUESTS`` requests. With ``ENV_KDA_QKVG_MXFP8_MAX_ROWS`` set, the
+    decode / verify [q | k | v | g] GEMM of up to that many rows runs on an MXFP8 copy of the weight instead."""
 
     _k31_defer_oproj = False
+    # The opt-in MXFP8 [q | k | v | g] projection (ENV_KDA_QKVG_MXFP8_MAX_ROWS): off unless __init__ reads a bound.
+    _qkvg_mxfp8_max_rows: int = 0
+    _qkvg_mxfp8_weight: Optional[torch.Tensor] = None
+    _qkvg_mxfp8_scale: Optional[torch.Tensor] = None
+    # The few-row tactics the verify's GEMM on that copy passes, by row count (ENV_KDA_QKVG_MXFP8_DEEP_RING): none
+    # unless finalize_decode_weights builds them with the copy. This default is read only; a layer keeps a dict of
+    # its own.
+    _qkvg_mxfp8_verify_tactics = MappingProxyType({})
+    # The opt-in MXFP8 copy of the o_proj weight (ENV_OPROJ_MXFP8_MAX_ROWS): None unless finalize_decode_weights
+    # builds one.
+    _oproj_mxfp8_max_rows: int = 0
+    _oproj_mxfp8: Optional[_K31OprojMxfp8] = None
 
     def __init__(
         self,
@@ -770,6 +1159,17 @@ class K31KDALinearAttention(nn.Module):
         # FP32 A_log / dt_bias / o_norm weight, and the packed BF16 / per-section FP32 convolution weights.
         self._qkvg_proj_weight: Optional[torch.Tensor] = None
         self._bfa_proj_weight: Optional[torch.Tensor] = None
+        # The opt-in MXFP8 copy of the fused [q | k | v | g] weight with its R128c4 scales, built by
+        # finalize_decode_weights when the row bound (read once, here) is above 0.
+        self._qkvg_mxfp8_max_rows = _mxfp8_switch_rows(ENV_KDA_QKVG_MXFP8_MAX_ROWS)
+        self._qkvg_mxfp8_weight: Optional[torch.Tensor] = None
+        self._qkvg_mxfp8_scale: Optional[torch.Tensor] = None
+        # The few-row tactics the verify's GEMM on that copy passes, by row count; built with the copy.
+        self._qkvg_mxfp8_verify_tactics: Dict[int, Any] = {}
+        # The opt-in MXFP8 copy of the o_proj weight for its push chain, built by finalize_decode_weights when
+        # the row bound (read once, here) is above 0.
+        self._oproj_mxfp8_max_rows = _mxfp8_switch_rows(ENV_OPROJ_MXFP8_MAX_ROWS)
+        self._oproj_mxfp8: Optional[_K31OprojMxfp8] = None
         self._w_q_t = self._w_k_t = self._w_v_t = None
         self._A_log_f32 = self._dt_bias_f32 = self._onorm_w_f32 = None
         self._packed_conv_weight: Optional[torch.Tensor] = None
@@ -821,6 +1221,21 @@ class K31KDALinearAttention(nn.Module):
         with torch.no_grad():
             self._qkvg_proj_weight = self._merge_projection_weights(
                 (self.q_proj, self.k_proj, self.v_proj, self.g_proj)
+            )
+            # The opt-in MXFP8 copy of the fused weight, rebuilt with it; none where the switch is off or the
+            # MXFP8 projection's few-row kernels do not serve the weight.
+            self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale = _k31_mxfp8_projection_copy(
+                self._qkvg_proj_weight,
+                self._qkvg_mxfp8_max_rows,
+                ENV_KDA_QKVG_MXFP8_MAX_ROWS,
+                "KDA: [q | k | v | g]",
+                "decode / verify",
+            ) or (None, None)
+            self._qkvg_mxfp8_verify_tactics = _k31_kda_qkvg_deep_ring_tactics(
+                self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale, self._qkvg_mxfp8_max_rows
+            )
+            self._oproj_mxfp8 = _k31_oproj_mxfp8_copy(
+                self.o_proj.weight, self._o_allreduce, self._oproj_mxfp8_max_rows, "KDA"
             )
             self._bfa_proj_weight = self._merge_projection_weights(
                 (self.f_a_proj, self.b_proj), pad_rows_to=8
@@ -1178,7 +1593,7 @@ class K31KDALinearAttention(nn.Module):
                 # A step padded for a prefill CUDA graph but run eagerly (graph warmup, or a bucket
                 # without a capture): the core covers the live rows, the padding rows are zero.
                 core = torch.cat([core, core.new_zeros((num_padding_rows,) + core.shape[1:])])
-        return self._project_output(core)
+        return self._project_output(core, attn_metadata)
 
     def forward(
         self,
@@ -1200,11 +1615,17 @@ class K31KDALinearAttention(nn.Module):
             out = allreduce_module(out, self._o_allreduce, FUSION_NONE, None, None)
         return out
 
-    def _project_output(self, core: torch.Tensor):
+    def _project_output(self, core: torch.Tensor, attn_metadata: AttentionMetadata):
         """o_proj and the all-reduce as one push chain where it serves (MNNVL all-reduce, a K the push GEMM has
         tactics for); else o_proj on the layout's low-M plan where it plans it, then the all-reduce; else the family
-        layer's."""
+        layer's. With ``ENV_OPROJ_MXFP8_MAX_ROWS`` set, the push chain of a step without a context request
+        (``attn_metadata``) of up to that many rows runs on the MXFP8 copy of the weight."""
         x = core.reshape(-1, self.proj_size)
+        mxfp8 = self._oproj_mxfp8
+        if _k31_oproj_mxfp8_serves(mxfp8, x, self._o_allreduce, attn_metadata):
+            if self._k31_defer_oproj:
+                return _K31PendingOproj(x, mxfp8.weight, self._o_allreduce, mxfp8.scale)
+            return oproj_allreduce_push(x, mxfp8.weight, self._o_allreduce, mxfp8.scale)
         if self._o_allreduce is not None and push_serves(x, self.o_proj.weight, self._o_allreduce):
             if self._k31_defer_oproj:
                 return _K31PendingOproj(x, self.o_proj.weight, self._o_allreduce)
@@ -1220,7 +1641,24 @@ class K31KDALinearAttention(nn.Module):
         return self._kda_core__project_output(core)
 
     def _decode_qkvg(self, x2d: torch.Tensor) -> torch.Tensor:
+        if self._qkvg_mxfp8_weight is not None and x2d.shape[0] <= self._qkvg_mxfp8_max_rows:
+            return mxfp8_project(x2d, self._qkvg_mxfp8_weight, self._qkvg_mxfp8_scale)
         return k31_low_m_linear(x2d, self._qkvg_proj_weight, self._k31_low_m_plan, True)
+
+    def _verify_qkvg(self, x: torch.Tensor) -> torch.Tensor:
+        """The verify's [q | k | v | g] GEMM over ``x`` [B, T, hidden]: on the layout's low-M plan, or on the opt-in
+        MXFP8 copy of the weight up to its row bound, there with the few-row tactic the layer keeps for the row count
+        (``_qkvg_mxfp8_verify_tactics``), else the kernel's own."""
+        if self._qkvg_mxfp8_weight is not None:
+            rows = x.numel() // x.shape[-1]
+            if rows <= self._qkvg_mxfp8_max_rows:
+                return mxfp8_project(
+                    x,
+                    self._qkvg_mxfp8_weight,
+                    self._qkvg_mxfp8_scale,
+                    tactic=self._qkvg_mxfp8_verify_tactics.get(rows),
+                )
+        return k31_planned_projection(x, self._qkvg_proj_weight, self._k31_low_m_plan, True)
 
     def _kda_core__project_gate_inputs(self, x: torch.Tensor):
         """``(beta, forget_gate)`` from the fused [f_a | b] GEMM and f_b."""
@@ -1255,7 +1693,7 @@ class K31KDALinearAttention(nn.Module):
         """The verify's [q | k | v | g] GEMM on the layout's low-M plan and the gate pair on two streams, in the order
         measured for ``num_rows`` (``_k31_verify_projection_pair``)."""
         qkvg, (beta, forget_gate) = _k31_verify_projection_pair(
-            lambda: k31_planned_projection(x, self._qkvg_proj_weight, self._k31_low_m_plan, True),
+            lambda: self._verify_qkvg(x),
             lambda: self._project_gate_inputs(x),
             self._projection_fork_event,
             self._projection_join_event,
@@ -1340,6 +1778,16 @@ def padded_attention_heads(num_heads: int) -> int:
 #: all-to-all, the combine and the V projection kernels. One launch then holds at most two row tiles per owned head,
 #: which leaves the SMs for its push-only CTAs; above it the separate kernels serve the step.
 _K31_HELIX_VALUE_MAX_ROWS = 24
+#: Opt-in; unset or 0 keeps ``_K31_HELIX_VALUE_MAX_ROWS``: generation-only steps of up to this many rows (1 to
+#: ``_K31_HELIX_VALUE_ENV_MAX_ROWS``) take that kernel instead. A launch of more row tiles has fewer push-only CTAs
+#: for its rows. The kernel's outputs agree with the separate kernels' up to the rounding points, not bit for bit,
+#: at every row count. Every rank of the CP group must hold the same limit (``_helix_value_limit``).
+ENV_HELIX_VALUE_MAX_ROWS = "TRTLLM_K31_HELIX_VALUE_MAX_ROWS"
+#: The largest limit that variable takes: six row tiles, the most a launch of this target's group (12 heads a rank,
+#: the 152 SMs of its GPU) holds under a layer of push-only CTAs (``K31HelixValue.run``: while the SMs hold two CTAs
+#: per owned head and row tile), and the largest limit that was measured. The kernel's receive buffers hold more
+#: rows; a launch of those has no push-only CTAs and was not measured.
+_K31_HELIX_VALUE_ENV_MAX_ROWS = 96
 #: That kernel's push-only CTAs send all of a rank's rows while its merging CTAs load the V weight and form the gate's
 #: sigmoid, so the peers get the rows they wait for earlier. The roles change, no value does.
 _K31_HELIX_VALUE_DEDICATED_PUSHERS = True
@@ -1347,6 +1795,49 @@ _K31_HELIX_VALUE_DEDICATED_PUSHERS = True
 #: (``K31MLA._query_chain_beside_indexer``): the rows of this target's largest tuned decode graph, 64 requests of a
 #: 6-row verify window.
 _QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS = 384
+
+
+def _helix_value_max_rows() -> int:
+    """Generation rows up to which a step takes the Helix value exchange: the row bound ``ENV_HELIX_VALUE_MAX_ROWS``
+    asks for (``_env_rows``: 1 to ``_K31_HELIX_VALUE_ENV_MAX_ROWS``), else ``_K31_HELIX_VALUE_MAX_ROWS``."""
+    asked = _env_rows(
+        ENV_HELIX_VALUE_MAX_ROWS,
+        1,
+        _K31_HELIX_VALUE_ENV_MAX_ROWS,
+        zero=f"the target's {_K31_HELIX_VALUE_MAX_ROWS} rows",
+    )
+    return asked or _K31_HELIX_VALUE_MAX_ROWS
+
+
+def _attention_kernel_deterministic() -> bool:
+    """Whether the launch asks for the deterministic attention kernels, as the attention op reads it:
+    ``FORCE_DETERMINISTIC`` or ``FORCE_ATTENTION_KERNEL_DETERMINISTIC`` set to ``1``."""
+    return (
+        os.environ.get("FORCE_DETERMINISTIC") == "1"
+        or os.environ.get("FORCE_ATTENTION_KERNEL_DETERMINISTIC") == "1"
+    )
+
+
+def _helix_value_limit(mapping, heads: int, max_rows: int) -> int:
+    """Generation rows up to which the steps of a layer of ``mapping`` take the Helix value exchange: what the
+    deployment takes of the layer's row limit ``max_rows`` (``helix_value_rows``; 0 where it does not take the
+    exchange), once every rank of the CP group is known to hold the same (``helix_value_group_rows``: collective at
+    the model's first call, so not inside CUDA graph capture).
+
+    The row limit is each rank's own setting (ENV_HELIX_VALUE_MAX_ROWS). Ranks that hold different limits would
+    part at a step of the rows between them: some would launch the exchange, whose merges wait for every peer's
+    rows with no timeout, the others the separate kernels. A group whose ranks differ is therefore refused, on
+    every rank, whatever the rows of the step that asks."""
+    limit = helix_value_rows(mapping, heads, max_rows)
+    if limit:
+        held = helix_value_group_rows(mapping, heads, limit)
+        if any(rows != limit for rows in held):
+            raise ValueError(
+                f"{ENV_HELIX_VALUE_MAX_ROWS}: the ranks of the Helix CP group hold different row limits of the "
+                f"value exchange, {list(held)} in rank order (this rank: {limit}). Set the variable to the same "
+                f"value on every rank, or on none."
+            )
+    return limit
 
 
 class K31MLA(nn.Module):
@@ -1362,7 +1853,7 @@ class K31MLA(nn.Module):
     #: The q_b deferral the DSA split ops read (``DeferredQB``; None: Op 1 projects q).
     dsa_deferred_q_b: Optional[DeferredQB] = None
     #: A packed layer leaves its index Q / K quantization, head weights and index-key cache write to Op 2's fused
-    #: FP8 prologue (``ops/attention/dsa_graph_ops``): the engine's indexer has the interface the prologue reads,
+    #: FP8 or FP4 prologue (``ops/attention/dsa_graph_ops``): the engine's indexer has the interface it reads,
     #: and under Helix a rank that does not own the new token's page passes a negative slot, which is not written.
     dsa_fused_index_prologue = True
     #: The low-M GEMM plan of the packed hidden-state projection (``ops/attention/dsa_packed_proj``); None: cuBLAS.
@@ -1370,6 +1861,9 @@ class K31MLA(nn.Module):
     #: The all-reduce o_proj pushes its partials through where the push chain serves, as a 1-tuple (so the module
     #: is not registered as a submodule); the owner (``K31MLARuntime``) sets it.
     _k31_o_allreduce: tuple = (None,)
+    #: The opt-in MXFP8 copy of the o_proj weight for its push chain (``ENV_OPROJ_MXFP8_MAX_ROWS``), or None; the
+    #: owner (``K31MLARuntime.finalize_decode_weights``) sets it.
+    _k31_oproj_mxfp8: Optional[_K31OprojMxfp8] = None
     #: Set by the decoder layer around a call whose output goes straight into its residual-add mix: a served
     #: o_proj returns a ``_K31PendingOproj`` that the mix finishes.
     _k31_defer_oproj = False
@@ -1377,14 +1871,33 @@ class K31MLA(nn.Module):
     _k31_o_reduced = False
     #: ``data_ptr`` of the layer input whose output gate the fused V projection already applied, else None.
     _k31_output_gate_fused: Optional[int] = None
+    #: The row limit the layer asks ``helix_value_rows`` for: the target's, unless __init__ reads an override
+    #: (ENV_HELIX_VALUE_MAX_ROWS).
+    _k31_helix_value_max_rows: int = _K31_HELIX_VALUE_MAX_ROWS
     #: Generation rows up to which a step takes the Helix value exchange (``_helix_value_exchange``): None until the
-    #: layer's first generation step asks ``helix_value_rows``; 0 where the deployment does not take it or the CP
-    #: group's setup failed.
+    #: layer's first generation call outside CUDA graph capture asks the deployment and the CP group
+    #: (``_helix_value_limit``); 0 where the deployment does not take it or the CP group's setup failed.
     _k31_helix_value_rows: Optional[int] = None
     #: The CP group's workspace of that exchange, once the group's first served step set it up.
     _k31_helix_value = None
     #: ``(v_b_proj, a copy the kernel can read)`` where the parameter does not lie as the kernel reads it.
     _k31_helix_value_weight: Optional[tuple] = None
+    #: Whether the Helix generation calls hold the op's kernel selection to one block per row over its kept keys
+    #: (``_attn_forward_gen``): off unless __init__ reads the deterministic attention settings
+    #: (``_attention_kernel_deterministic``).
+    _k31_helix_one_block_per_row: bool = False
+    #: The opt-in MXFP8 ``q_b`` projection (ENV_MLA_Q_MXFP8_MAX_ROWS): off unless __init__ reads a bound; the copy
+    #: of ``q_b_proj``'s weight with its R128c4 scales is built by ``finalize_decode_weights``.
+    _q_b_mxfp8_max_rows: int = 0
+    _q_b_mxfp8_weight: Optional[torch.Tensor] = None
+    _q_b_mxfp8_scale: Optional[torch.Tensor] = None
+    #: The opt-in MXFP8 packed input projection (ENV_MLA_PACK_MXFP8_MAX_ROWS): off unless __init__ reads a bound;
+    #: the copy of the packed hidden-state weight with its R128c4 scales is built by ``finalize_decode_weights``,
+    #: which then also hands Op 1 the projection on it (``dsa_packed_hidden_gemm``; None: Op 1's planned BF16 GEMM).
+    _pack_mxfp8_max_rows: int = 0
+    _pack_mxfp8_weight: Optional[torch.Tensor] = None
+    _pack_mxfp8_scale: Optional[torch.Tensor] = None
+    dsa_packed_hidden_gemm: Optional[PackedHiddenGemm] = None
 
     def __init__(
         self,
@@ -1596,6 +2109,12 @@ class K31MLA(nn.Module):
                 create_helix_attention,
             )
 
+            # The row limit of the Helix value exchange (_helix_value_exchange): the override is read once, here,
+            # and a value outside its range fails the build.
+            self._k31_helix_value_max_rows = _helix_value_max_rows()
+            # The deterministic attention settings, which the generation calls follow (_attn_forward_gen): read
+            # once, here, as the attention op reads them once.
+            self._k31_helix_one_block_per_row = _attention_kernel_deterministic()
             self.mqa = create_helix_attention(
                 config.attn_backend,
                 self.layer_idx,
@@ -1627,6 +2146,10 @@ class K31MLA(nn.Module):
             self.dsa_deferred_q_b = DeferredQB(
                 _QUERY_CHAIN_BESIDE_INDEXER_MAX_ROWS, self._k31_q_b, self._k31_gen_projects_q_b
             )
+            # The opt-in MXFP8 q_b of that query chain: the bound is read once, here.
+            self._q_b_mxfp8_max_rows = _mxfp8_switch_rows(ENV_MLA_Q_MXFP8_MAX_ROWS)
+            # The opt-in MXFP8 packed input projection of Op 1: likewise.
+            self._pack_mxfp8_max_rows = _mxfp8_switch_rows(ENV_MLA_PACK_MXFP8_MAX_ROWS)
         else:
             self.mqa = K31MLAAttention(
                 config.attn_backend,
@@ -1751,6 +2274,29 @@ class K31MLA(nn.Module):
         padded[:, : self.num_heads_tp].copy_(q_pe)
         return padded
 
+    def _q_pe_in_fused_q(
+        self, fused_q: torch.Tensor, q_pe: torch.Tensor, quant_q: torch.Tensor
+    ) -> torch.Tensor:
+        """The padded ``q_pe`` of the query chain beside the indexer, for a query ``fused_q`` of ``_new_fused_q``
+        and the FP8 query ``quant_q`` mla_rope_generation writes (``_rope_generation_buffers``).
+
+        Over an FP8 latent pool the kernel writes the query it rotates into ``quant_q`` only, every head of it, and
+        reads no more of ``fused_q`` than its latent columns: the RoPE columns of ``fused_q`` are free (the
+        one-stream path leaves them unwritten) and their padding heads are already zero. ``q_pe`` is copied there
+        and those columns are returned: the copy alone, with no buffer for ``q_pe`` and no fill of ``quant_q``.
+
+        Over any other pool the kernel writes the rotated query into those columns, so the chain keeps the
+        one-stream path's launches: the zero fill of ``quant_q``'s padding heads and ``_padded_q_pe``.
+        """
+        if self.num_heads_attn == self.num_heads_tp:
+            return q_pe
+        if not self.mqa.has_fp8_kv_cache:
+            quant_q[:, self.num_heads_tp :].zero_()
+            return self._padded_q_pe(q_pe)
+        padded = fused_q[:, :, self.kv_lora_rank :]
+        padded[:, : self.num_heads_tp].copy_(q_pe)
+        return padded
+
     def _attention_heads_out(self, attn_out_latent: torch.Tensor) -> torch.Tensor:
         """``[seq, num_heads_tp, kv_lora_rank]`` view of the backend output (padding heads dropped); under Helix
         ``[seq, num_heads_tp_cp, kv_lora_rank]``, the combined output of this rank's heads."""
@@ -1852,8 +2398,24 @@ class K31MLA(nn.Module):
         With ``value_out`` (the V projection's output buffer of a generation phase) a step the Helix value exchange
         serves ends there: ``value_out`` holds the values of this rank's heads and None is returned
         (``_helix_value_exchange``). ``predicted`` is the Helix call's sparse prediction where the caller made it
-        ahead (``helix_mla_predict``)."""
+        ahead (``helix_mla_predict``).
+
+        Under the deterministic attention settings a Helix generation call holds the op's kernel selection to one
+        block per row over its kept keys (``SparseRuntimeParams.max_num_ctas_per_seq_kv``): the selection then
+        makes no split that it sizes by the step's rows, and launches no second kernel to merge one. A call whose
+        caller preset that limit keeps the caller's carrier and limit."""
         if self.mapping.has_cp_helix():
+            if (
+                self._k31_helix_one_block_per_row
+                and kwargs.get("attention_input_type") == AttentionInputType.generation_only
+            ):
+                carrier = kwargs.get("sparse_runtime_params")
+                if carrier is None or carrier.max_num_ctas_per_seq_kv is None:
+                    # A carrier of the call's own: the backend's prediction may write into it.
+                    kwargs["sparse_runtime_params"] = replace(
+                        SparseRuntimeParams() if carrier is None else carrier,
+                        max_num_ctas_per_seq_kv=1,
+                    )
             partial, stats = helix_mla_partials(
                 self, q, attn_metadata, predicted=predicted, **kwargs
             )
@@ -1871,26 +2433,37 @@ class K31MLA(nn.Module):
         attn_metadata: AttentionMetadata,
         output: torch.Tensor,
     ) -> bool:
-        """A generation-only step of up to ``_K31_HELIX_VALUE_MAX_ROWS`` rows: the CP exchange of this rank's
-        ``partial`` and ``stats``, the combine, the V up-projection and, with the output gate's block of the packed
-        hidden-state projection at hand, the sigmoid gate as one kernel (``helix_value_exchange``) into ``output``.
-        False, with nothing launched, taken or recorded, for a step it does not serve: the generic combine and
-        ``_value_projection`` follow.
+        """A generation-only step of up to the layer's row limit (``_K31_HELIX_VALUE_MAX_ROWS``, or the override of
+        ``ENV_HELIX_VALUE_MAX_ROWS``): the CP exchange of this rank's ``partial`` and ``stats``, the combine, the V
+        up-projection and, with the output gate's block of the packed hidden-state projection at hand, the sigmoid
+        gate as one kernel (``helix_value_exchange``) into ``output``. False, with nothing launched, taken or
+        recorded, for a step it does not serve: the generic combine and ``_value_projection`` follow, and the
+        combine finds the no-op rows the step's Top-K merge handed it (``helix_combine_noop_rows``).
 
         A rank whose peers run the exchange must run it too (their kernels wait for its partials), so every rank of
-        the CP group decides alike: from the deployment, from the step's row count and the types and shapes of its
-        tensors, and from the group's workspace, which the ranks create together in their first such step outside
-        CUDA graph capture and which hands out the slots. What only this rank knows (where its tensors lie in
-        memory, its gate, its no-op rows) never changes the decision: a tensor the kernel cannot read where it lies
-        is copied, and a no-op mask that does not cover the step's rows is an error.
+        the CP group must decide alike. It decides from the deployment, from the step's row count and the types and
+        shapes of its tensors, from the group's workspace, which the ranks create together in their first such step
+        outside CUDA graph capture and which hands out the slots, and from the row limit. The limit is each rank's
+        own setting, so the group compares it first (``_helix_value_limit``): at the layer's first generation call
+        outside CUDA graph capture, whatever that step's rows, every rank learns what the others hold, and a group
+        that differs fails there on every rank. No step is served before that. What only this rank knows (where its
+        tensors lie in memory, its gate, its no-op rows) never changes the decision: a tensor the kernel cannot read
+        where it lies is copied, and a no-op mask that does not cover the step's rows is an error.
 
         Not inside a breakable CUDA graph: there the attention op runs eagerly between captured ops, and a replay
         would not hand it the packed gate of the captured projection."""
         rows = partial.shape[0]
         limit = self._k31_helix_value_rows
         if limit is None:
-            limit = self._k31_helix_value_rows = helix_value_rows(
-                self.mapping, self.num_heads_tp, _K31_HELIX_VALUE_MAX_ROWS
+            if (
+                torch.cuda.is_current_stream_capturing()
+                or is_in_breakable_cuda_graph()
+                or torch.compiler.is_compiling()
+            ):
+                # The group compares its limits in a collective, which cannot run here; no workspace exists yet.
+                return False
+            limit = self._k31_helix_value_rows = _helix_value_limit(
+                self.mapping, self.num_heads_tp, self._k31_helix_value_max_rows
             )
         heads, owned = self.num_heads_tp, self.num_heads_tp_cp
         v_weight = self.v_b_proj
@@ -1909,13 +2482,6 @@ class K31MLA(nn.Module):
             or tuple(v_weight.shape) != (owned, self.v_head_dim, self.kv_lora_rank)
         ):
             return False
-        noop_rows = helix_combine_noop_rows(attn_metadata, rows)
-        if noop_rows is not None and noop_rows.numel() < rows:
-            # Only this rank sees its mask: turning the step down here would leave its peers' kernels waiting for
-            # this rank's partials.
-            raise ValueError(
-                f"Helix generation step of {rows} rows with a no-op mask of {noop_rows.numel()} rows"
-            )
         workspace = self._k31_helix_value
         if workspace is None:
             if torch.cuda.is_current_stream_capturing():
@@ -1933,6 +2499,15 @@ class K31MLA(nn.Module):
         slot = workspace.next_slot(self.layer_idx) if rows <= workspace.rows_served else None
         if slot is None:
             return False
+        # The step is the exchange's from here on, so only now does it take the combine's no-op rows: a Top-K merge
+        # hands them for one use, and a step turned down above leaves them to the generic combine.
+        noop_rows = helix_combine_noop_rows(attn_metadata, rows)
+        if noop_rows is not None and noop_rows.numel() < rows:
+            # Only this rank sees its mask: turning the step down here would leave its peers' kernels waiting for
+            # this rank's partials.
+            raise ValueError(
+                f"Helix generation step of {rows} rows with a no-op mask of {noop_rows.numel()} rows"
+            )
         # This rank's own layouts, as the kernel reads them: the real heads of the padded rows, in place.
         partial = partial.reshape(rows, -1)[:, : heads * self.kv_lora_rank]
         if partial.stride(1) != 1 or partial.stride(0) % 8 or partial.data_ptr() % 16:
@@ -2126,6 +2701,70 @@ class K31MLA(nn.Module):
             q_normed, self.q_b_proj.weight, getattr(self, "_k31_low_m_plan", None), True
         )
 
+    def _k31_gen_q_b(self, q_normed: torch.Tensor) -> torch.Tensor:
+        """The deferred ``q_b`` of a generation-only step (``_forward_generation_beside_indexer``): ``_k31_q_b``,
+        or the opt-in MXFP8 copy of the weight up to its row bound."""
+        if self._q_b_mxfp8_weight is not None and q_normed.shape[0] <= self._q_b_mxfp8_max_rows:
+            return mxfp8_project(q_normed, self._q_b_mxfp8_weight, self._q_b_mxfp8_scale)
+        return self._k31_q_b(q_normed)
+
+    def _k31_packed_hidden_mxfp8(
+        self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata
+    ) -> Optional[torch.Tensor]:
+        """Op 1's packed input projection on the opt-in MXFP8 copy of the packed weight (``PackedHiddenGemm``): for a
+        step without a context request (decode and verify rows only, the steps the other MXFP8 switches serve; a
+        prefill or mixed step keeps the BF16 weight for all of its rows) of up to the copy's row bound; None for
+        every other call, which Op 1 then runs on the BF16 weight. Op 1 is captured in CUDA graphs, whose replays
+        repeat the capture's answer: the row count is the graph's, and so is ``num_contexts != 0`` on this target,
+        which runs without attention DP (a rank's prefill graphs replay for its own context requests only, its
+        generation graphs for steps without one)."""
+        if (
+            self._pack_mxfp8_weight is None
+            or attn_metadata.num_contexts != 0
+            or hidden_states.shape[0] > self._pack_mxfp8_max_rows
+        ):
+            return None
+        return mxfp8_project(hidden_states, self._pack_mxfp8_weight, self._pack_mxfp8_scale)
+
+    def finalize_decode_weights(self) -> None:
+        """Build the derived decode weights once the checkpoint values are in place: with
+        ``ENV_MLA_Q_MXFP8_MAX_ROWS`` set, the MXFP8 copy of ``q_b_proj``'s weight, and with
+        ``ENV_MLA_PACK_MXFP8_MAX_ROWS`` set, the MXFP8 copy of the packed hidden-state weight (where the loader
+        packed the layer's input projections) with Op 1's projection on it (``dsa_packed_hidden_gemm``), each with
+        its kernels compiled for the rows up to its bound; no copy off the GPU, where those kernels do not serve
+        the weight (``_k31_mxfp8_projection_copy``) or where the layer's input projections are not packed, each of
+        which a switch that is on reports in the log. Every call builds the copies from the weights as they are
+        then, so a second weight load leaves no copy of the first. Nothing without the switches."""
+        if self._q_b_mxfp8_max_rows > 0:
+            self._q_b_mxfp8_weight, self._q_b_mxfp8_scale = _k31_mxfp8_projection_copy(
+                self.q_b_proj.weight.data,
+                self._q_b_mxfp8_max_rows,
+                ENV_MLA_Q_MXFP8_MAX_ROWS,
+                "MLA: q_b",
+                "generation",
+            ) or (None, None)
+        if self._pack_mxfp8_max_rows > 0:
+            packed = getattr(self, PACKED_HIDDEN_WEIGHT, None)
+            what = "MLA: the packed input projection"
+            if packed is None:
+                copy = None
+                _k31_mxfp8_no_copy(
+                    ENV_MLA_PACK_MXFP8_MAX_ROWS,
+                    self._pack_mxfp8_max_rows,
+                    what,
+                    "the layer's input projections are not packed",
+                )
+            else:
+                copy = _k31_mxfp8_projection_copy(
+                    packed,
+                    self._pack_mxfp8_max_rows,
+                    ENV_MLA_PACK_MXFP8_MAX_ROWS,
+                    what,
+                    "generation",
+                )
+            self._pack_mxfp8_weight, self._pack_mxfp8_scale = copy or (None, None)
+            self.dsa_packed_hidden_gemm = None if copy is None else self._k31_packed_hidden_mxfp8
+
     def _k31_gen_projects_q_b(self, q: torch.Tensor, attn_metadata: AttentionMetadata) -> bool:
         """Whether the generation path runs the deferred ``q_b`` itself, beside the indexer
         (``_query_chain_beside_indexer``)."""
@@ -2152,7 +2791,9 @@ class K31MLA(nn.Module):
 
     def _rope_generation_buffers(self, attn_metadata, num_tokens: int, device) -> SimpleNamespace:
         """mla_rope_generation's outputs besides the query, over an FP8 latent pool: the trtllm-gen scheduler
-        buffers, the BMM scales and the FP8 query, sized as ``forward_absorption_generation`` sizes them."""
+        buffers, the BMM scales and the FP8 query, sized as ``forward_absorption_generation`` sizes them. The kernel
+        writes every head of the FP8 query, the padding heads from the zero padding heads of the query and of
+        ``q_pe``: none of it is filled here (``_q_pe_in_fused_q``)."""
         md = attn_metadata
         cu_rows = (
             max(md.num_seqs, num_tokens) + 1
@@ -2179,24 +2820,36 @@ class K31MLA(nn.Module):
         merge) while the auxiliary stream runs the deferred ``q_b``, the padding heads, the W_UK absorption and
         mla_rope_generation; the attention call then takes that prediction instead of predicting, and the step ends
         as on the one-stream path (``_attn_forward_gen``: the CP combine and the V projection, or the Helix value
-        exchange). The two chains share no buffer (the indexer reads the index keys and writes the Top-K and its row
-        lengths; the query chain reads the latent query and appends the new latents), so these are the same kernels
-        on the same inputs as the one-stream path: the same bits."""
+        exchange). The two chains share no buffer (the indexer reads the index keys and writes the Top-K, its row
+        lengths and the combine's no-op rows, all read on this stream after the join; the query chain reads the
+        latent query and appends the new latents), so the projection, the absorption, the RoPE kernel and the
+        attention get the inputs they get on the one-stream path: the same bits. With ``ENV_MLA_Q_MXFP8_MAX_ROWS``
+        set, the chain's ``q_b`` of up to that many rows reads the MXFP8 copy of its weight instead
+        (``_k31_gen_q_b``).
+
+        The chain starts behind the prediction's index logits where the key-sharded merge serves the step, and with
+        the prediction where it launches no such logits: a layer that shares a Top-K, a step of the all-gather merge
+        (``helix_mla_predict``, ``fork_event``). The logits and ``q_b`` each take every SM: launched together they
+        run one after the other, and the Top-K, the push and the merge wait for both. Behind the logits, ``q_b`` and
+        the rest of the chain run beside the launches that follow them instead.
+
+        Between ``q_b`` and the W_UK absorption the chain launches one fill and one copy, two launches fewer than the
+        one-stream path and no other bit: ``q_pe`` goes into the query's RoPE columns, whose padding heads the query's
+        own fill zeroes, and the padding heads of the FP8 query take no fill, since the kernel writes them
+        (``_q_pe_in_fused_q``)."""
         num_tokens = q.shape[0]
         md = attn_metadata
         rope = self._rope_generation_buffers(md, num_tokens, q.device)
 
         def query_chain():
             projected = (
-                self._k31_q_b(q) if q.shape[-1] != self.num_heads_tp * self.qk_head_dim else q
+                self._k31_gen_q_b(q) if q.shape[-1] != self.num_heads_tp * self.qk_head_dim else q
             )
             q_nope, q_pe = projected.view([-1, self.num_heads_tp, self.qk_head_dim]).split(
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
             )
-            if self.num_heads_attn != self.num_heads_tp:
-                rope.q8[:, self.num_heads_tp :].zero_()
-            q_pe = self._padded_q_pe(q_pe)
             fused_q = self._new_fused_q(projected, num_tokens)
+            q_pe = self._q_pe_in_fused_q(fused_q, q_pe, rope.q8)
             self._bmm_bf16_out(
                 q_nope.transpose(0, 1),
                 self.k_b_proj_trans,
@@ -2217,11 +2870,15 @@ class K31MLA(nn.Module):
             )
             return fused_q, q_pe
 
+        # Where the two streams fork, the prediction records the fork itself: behind its index logits where the
+        # key-sharded merge serves the step (launched with them, the chain's ``q_b`` would queue with them).
+        fork_event = self.ln_events[0] if runs_in_parallel(self.aux_stream) else None
         predicted, (fused_q, q_pe) = maybe_execute_in_parallel(
             lambda: helix_mla_predict(
                 self,
                 q,
                 md,
+                fork_event=fork_event,
                 attention_input_type=AttentionInputType.generation_only,
                 sparse_backend_args=kwargs.get("sparse_backend_args"),
             ),
@@ -2229,6 +2886,7 @@ class K31MLA(nn.Module):
             self.ln_events[0],
             self.ln_events[1],
             self.aux_stream,
+            fork_recorded_by_fn0=fork_event is not None,
         )
         logger.info_once(
             "Kimi K3.1 MLA: Helix sparse MLA with the query chain beside the indexer",
@@ -2434,8 +3092,16 @@ class K31MLA(nn.Module):
         all-reduce run as one push chain where it serves, and ``_k31_o_reduced`` tells the owner the output is
         already reduced. With ``_k31_defer_oproj`` (set by the decoder layer around a call whose output goes straight
         into its residual-add mix) a served call returns a ``_K31PendingOproj`` instead, which that mix finishes.
+        With ``_k31_oproj_mxfp8`` (the opt-in MXFP8 copy of the weight) the push chain of a step without a context
+        request, of up to the copy's row bound, runs on that copy.
         """
         (o_allreduce,) = self._k31_o_allreduce
+        mxfp8 = self._k31_oproj_mxfp8
+        if _k31_oproj_mxfp8_serves(mxfp8, attn_output, o_allreduce, attn_metadata):
+            self._k31_o_reduced = True
+            if self._k31_defer_oproj:
+                return _K31PendingOproj(attn_output, mxfp8.weight, o_allreduce, mxfp8.scale)
+            return oproj_allreduce_push(attn_output, mxfp8.weight, o_allreduce, mxfp8.scale)
         if o_allreduce is not None and push_serves(attn_output, self.o_proj.weight, o_allreduce):
             self._k31_o_reduced = True
             if self._k31_defer_oproj:
@@ -4206,6 +4872,9 @@ def resolve_attention_quant_config(
 class K31MLARuntime(nn.Module):
     """Wraps K3 MLA and applies its external TP output reduction."""
 
+    # The row bound of the opt-in MXFP8 o_proj push chain (ENV_OPROJ_MXFP8_MAX_ROWS): off unless __init__ reads one.
+    _oproj_mxfp8_max_rows: int = 0
+
     def __init__(
         self,
         cfg: "PretrainedConfig",
@@ -4273,6 +4942,16 @@ class K31MLARuntime(nn.Module):
         # o_proj pushes its partials through this all-reduce where the push chain serves (a 1-tuple: the module
         # stays registered here only).
         self.mixer._k31_o_allreduce = (self._o_allreduce,)
+        # The opt-in MXFP8 copy of o_proj's weight for its push chain: the row bound, read once, here.
+        self._oproj_mxfp8_max_rows = _mxfp8_switch_rows(ENV_OPROJ_MXFP8_MAX_ROWS)
+
+    def finalize_decode_weights(self) -> None:
+        """Build the opt-in MXFP8 copy of o_proj's weight for its push chain (``ENV_OPROJ_MXFP8_MAX_ROWS``), once
+        the checkpoint values are in."""
+        with torch.no_grad():
+            self.mixer._k31_oproj_mxfp8 = _k31_oproj_mxfp8_copy(
+                self.mixer.o_proj.weight, self._o_allreduce, self._oproj_mxfp8_max_rows, "MLA"
+            )
 
     def forward(
         self,
@@ -4880,7 +5559,8 @@ class K31TextModel(DecoderModel):
         mixer = getattr(layer, "self_attn", None)
         if mixer is None:
             return None
-        # The MLA projections sit on the runtime wrapper's ``mixer``; this target packs no input projection.
+        # The MLA projections sit on the runtime wrapper's ``mixer``. Where the loader packed its input projections
+        # (``weights.py``), ``kv_a_proj_with_mqa``'s weight is the row view at the start of the packed BF16 weight.
         mixer = getattr(mixer, "mixer", mixer)
         return getattr(getattr(mixer, "kv_a_proj_with_mqa", None), "weight", None)
 
@@ -5160,6 +5840,15 @@ class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
             helix_fused_norm_rope=dspark_norm_rope_kernel_enabled(),
             # The rows that decode reads on each rank, planned in one kernel launch.
             helix_plan_kernel=dspark_helix_plan_kernel_enabled(),
+            # o_proj, the MLP down projection and fc (split over the ranks) with their all-reduce and the norm after
+            # it in two kernel launches each; off unless TRTLLM_K31_DSPARK_TP_FUSIONS=1.
+            tp_fusions=dspark_tp_fusions_enabled(),
+            # The large projections on MXFP8 copies of their weights at up to the rows of each one's switch; no
+            # switch set, no copy.
+            mxfp8_max_rows=_dspark_mxfp8_rows(),
+            # Each layer's MLP gate / up projection and its SiLU-and-multiply in one kernel launch; off unless
+            # TRTLLM_K31_DSPARK_GATE_UP_SILU_KERNEL=1.
+            fused_gate_up_silu=dspark_gate_up_silu_kernel_enabled(),
         )
         vocab_size = text_config_of(model_config.pretrained_config).vocab_size
         if not draft_model.context_kv_only and not 0 <= draft_model.mask_token_id < vocab_size:
@@ -6253,6 +6942,12 @@ class K31DFlashWorker(
         del draft_model
         return None
 
+    def _draft_shard_logits(self, draft_model, head, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's vocab shard of the drafted block's logits, which the vocab-parallel draft tokens read: the
+        LM head's own projection (``head`` is the engine's vocab-parallel head over it)."""
+        del draft_model
+        return head.local_logits(hidden_states)
+
     def _init_ctx_block_offsets(self, draft_kv_cache_manager, pool, L, nkv, hd, page_size) -> bool:
         """Validate the draft KV pool layout and resolve its offset decode constant.
 
@@ -6645,6 +7340,12 @@ class K31DFlashWorker(
         target_tokens = self._sample_tokens_for_batch(
             logits, spec_metadata, num_contexts, batch_size
         )
+        # A forced acceptance count (TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, a benchmark setting): the
+        # acceptance launch writes the counts, with the draws of _apply_force_accepted_tokens. None without
+        # one, and in the eager warmup of a CUDA-graph step.
+        force = self._fused_force_params(runtime_draft_len, spec_metadata, target_tokens.device)
+        if force is not None and runtime_draft_len <= MAX_DRAFT_LEN:
+            return strict_accept(target_tokens, draft_tokens, num_contexts, batch_size, force)
         accepted_tokens, num_accepted_tokens = strict_accept(
             target_tokens, draft_tokens, num_contexts, batch_size
         )
@@ -7186,10 +7887,14 @@ class K31DFlashWorker(
                     and not spec_metadata.wants_advanced_draft_sampling
                 ):
                     # Greedy draft tokens straight from this rank's vocab shard
-                    # of the block logits, bit-identical to refining the
-                    # gathered logits and taking the per-position argmax.
+                    # of the block logits (_draft_shard_logits). From the LM
+                    # head's own projection they are bit-identical to refining
+                    # the gathered logits and taking the per-position argmax;
+                    # a worker that reads the shard from a copy of the head
+                    # (the Helix DSpark worker's MXFP8 one) drafts from that
+                    # copy's logits, which differ from the head's.
                     head = vocab_parallel.head
-                    local_block = head.local_logits(gen_hidden_states)
+                    local_block = self._draft_shard_logits(draft_model, head, gen_hidden_states)
                     gen_draft_tokens = vocab_parallel.draft_tokens(
                         draft_model, local_block.view(-1, K, local_block.shape[-1]), inputs
                     )
@@ -7688,6 +8393,17 @@ class K31HelixDSparkWorker(K31DSparkWorkerMixin, K31HelixDFlashWorker):
             attn_metadata.update_for_spec_dec(refresh_device_metadata=False)
             return
         super()._update_metadata_for_draft(attn_metadata)
+
+    def _draft_shard_logits(self, draft_model, head, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's vocab shard of the drafted block's logits on the family drafter's MXFP8 copy of the draft
+        head, where it keeps one that serves these rows (``ENV_DSPARK_HEAD_MXFP8_MAX_ROWS``); the LM head's own
+        projection otherwise, as without the switch. The draft step asks for the shard only where it takes greedy
+        draft tokens from it, so a step that samples its drafts reads the BF16 head whatever the switch says."""
+        if isinstance(draft_model, K31DSparkDraftModel):
+            logits = draft_model.mxfp8_head_logits(head.lm_head, hidden_states)
+            if logits is not None:
+                return logits
+        return super()._draft_shard_logits(draft_model, head, hidden_states)
 
 
 # ====================================================================================================================
@@ -8739,9 +9455,11 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
 
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
-    # The family's hybrid KDA + MLA + DSA cache manager, and the engine attention backend class that declares the
-    # Helix DSA metadata.
-    runtime_hooks = replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31HelixDSABackend)
+    # The family's hybrid KDA + MLA + DSA cache manager, the engine attention backend class that declares the
+    # Helix DSA metadata, and the family's pack of a decode step's small input copies.
+    runtime_hooks = with_k31_step_input_pack(
+        replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31HelixDSABackend)
+    )
 
     def __init__(
         self,

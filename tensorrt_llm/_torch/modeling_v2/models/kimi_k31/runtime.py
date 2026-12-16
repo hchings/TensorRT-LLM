@@ -39,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
     _item_num_input_tokens,
     _prompt_trimmed_prefix,
 )
+from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
 from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.logger import logger
 
@@ -967,3 +968,51 @@ K31_SM103_PERF_RUNTIME_HOOKS = dataclasses.replace(
     executor_events=K31ExecutorEvents(),
     context_onehot_index_fill=True,
 )
+
+#: Set to 0 to keep every input copy of a decode step a direct copy on a target that arms ``K31StepInputPack``.
+_ENV_STEP_INPUT_PACK = "TRTLLM_K31_STEP_INPUT_PACK"
+
+
+class K31StepInputPack(StepInputPack):
+    """The family's pack of a decode step's small input copies (the engine's ``StepInputPack``), issued once the
+    step's inputs and the drafter's are prepared, ahead of the graph replay (``issue_after_prepare``).
+
+    The engine opens it for a replay of an already captured decode graph. The step's small uploads that the forward
+    reads first then reach the device as one upload and one scatter launch in place of one copy each: the positions,
+    the Helix offsets, the prompt and KV lengths, the generation index pointers, request indices and slot mappings,
+    the Helix sparse rows' lengths, the sampler's seeds and offsets, and the drafter's slot lengths, base pages,
+    position offsets, snapshot slots and block counts. The page tables stay direct copies (they are too large for the
+    pack's one upload and scatter to be the cheaper way), and so does an upload that device work of the preparation
+    reads back: a Helix verify step's per-token KV lengths (the indexer schedule) and the sparse rows' request
+    indices (the block-offset gather). Device work that reads a packed destination issues the pack first
+    (``step_inputs.flush_metadata``): the indexer schedule of a step with one row per request, and the proposal
+    rows of a request arriving on a disaggregated server.
+    """
+
+    issue_after_prepare = True
+    # ``begin`` waits for the upload issued RING issues earlier before it reuses that pinned buffer. A step of the
+    # family issues the pack once, and once more for each reader named above and for each write the pack could not
+    # take; with 8 buffers that upload belongs to an earlier step until one step issues the pack 8 times.
+    RING = 8
+
+    def __init__(self, device) -> None:
+        super().__init__(device, parallel_scatter=True)
+
+
+def k31_step_input_pack_enabled() -> bool:
+    """Whether a target that arms the family's step-input pack runs with it (opt-out via env)."""
+    value = os.environ.get(_ENV_STEP_INPUT_PACK, "1")
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+def with_k31_step_input_pack(hooks: RuntimeHooks) -> RuntimeHooks:
+    """``hooks`` with the family's step-input pack (``K31StepInputPack``) and the sampler's seed and offset uploads
+    in it; ``hooks`` as given when the launch turned the pack off (``TRTLLM_K31_STEP_INPUT_PACK=0``)."""
+    if not k31_step_input_pack_enabled():
+        return hooks
+    return dataclasses.replace(
+        hooks,
+        pack_step_inputs=True,
+        step_input_pack_factory=K31StepInputPack,
+        pack_spec_rng_uploads=True,
+    )

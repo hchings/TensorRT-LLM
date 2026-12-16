@@ -950,9 +950,9 @@ def _pack_mla_hidden_projection(attn) -> bool:
 
 
 def _finalize_weight_load(llm, num_params: int, num_moe_layers: int) -> None:
-    """Build the KDA layers' derived decode weights and pack each MLA layer's input projections
-    [q_a | kv_a | wk | weights_proj | g_proj] into one GEMM weight (the modules keep row views of it), once the
-    checkpoint values are in place."""
+    """Build the KDA layers' derived decode weights, pack each MLA layer's input projections
+    [q_a | kv_a | wk | weights_proj | g_proj] into one GEMM weight (the modules keep row views of it) and build
+    the MLA layers' derived decode weights, once the checkpoint values are in place."""
     num_mla = num_packed = 0
     for layer in llm.model.layers:
         if not _has_weights(layer):
@@ -963,6 +963,8 @@ def _finalize_weight_load(llm, num_params: int, num_moe_layers: int) -> None:
         elif getattr(layer, "self_attn", None) is not None:
             num_mla += 1
             num_packed += _pack_mla_hidden_projection(layer.self_attn.mixer)
+            layer.self_attn.mixer.finalize_decode_weights()
+            layer.self_attn.finalize_decode_weights()
     logger.info(
         f"Kimi K3.1: loaded {num_params} parameters and expert slices of {num_moe_layers} layers; "
         f"packed the input projections of {num_packed} of {num_mla} MLA layers"

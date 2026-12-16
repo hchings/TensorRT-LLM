@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Strict acceptance of a uniform-width speculative draft, in one Triton launch."""
+"""Strict acceptance of a uniform-width speculative draft, in one Triton launch; with a forced acceptance
+count, the forced counts in that launch."""
 
 from __future__ import annotations
+
+from typing import Optional
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.speculative.fused_accept import MAX_DRAFT_LEN
+from tensorrt_llm._torch.speculative.fused_accept import fused_strict_accept as _fused_strict_accept
 from tensorrt_llm._torch.speculative.spec_tail_kernels import strict_accept as _strict_accept
 
 
@@ -19,6 +24,14 @@ class StrictAccept(OpWrapper):
     num_contexts + num_gens`. A context row accepts its one token (count 1, column 0 defined only);
     a generation row copies its K + 1 target tokens and counts 1 + the number of leading draft
     tokens equal to them.
+
+    `force` (None: the acceptance above) is the forced acceptance count of a benchmark run, as
+    `SpecWorkerBase._fused_force_params` returns it: `(base_total, max_total, frac, pool, counter,
+    counter_stride, slot_stride, pool_size)`. The tokens are the same; every generation row counts
+    `base_total`, plus 1 where `frac > 0`, `base_total < max_total` and the row's draw from the
+    float32 `pool`, at `((counter + 1) * counter_stride + row * slot_stride) & (pool_size - 1)`, is
+    below `frac`; the int64 `counter` is advanced by one in place for such a call. K is at most
+    `MAX_DRAFT_LEN` then.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
@@ -58,7 +71,9 @@ class StrictAccept(OpWrapper):
     K = max_draft_len (4 for DFlash2 w5, 7 for w8) and the target tokens the
     engine sampled for the step; ragged verification takes the engine's ragged
     helpers instead. The worker then applies its forced-acceptance override to
-    the counts.
+    the counts; a target may hand the override's decision in as `force` instead,
+    which takes the engine's launch that writes the forced counts itself
+    (`fused_strict_accept`): the counts and the draws of the override.
 
     Pure function of its inputs: no metadata, workspace or state; the outputs
     are allocated per call. One launch with a fixed 128-row block, so one
@@ -76,8 +91,11 @@ class StrictAccept(OpWrapper):
         draft_tokens: torch.Tensor,
         num_contexts: int,
         batch_size: int,
+        force: Optional[tuple] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _strict_accept(target_tokens, draft_tokens, num_contexts, batch_size)
+        if force is None:
+            return _strict_accept(target_tokens, draft_tokens, num_contexts, batch_size)
+        return _fused_strict_accept(target_tokens, draft_tokens, num_contexts, batch_size, force)
 
     def reference(
         self,
@@ -85,10 +103,13 @@ class StrictAccept(OpWrapper):
         draft_tokens: torch.Tensor,
         num_contexts: int,
         batch_size: int,
+        force: Optional[tuple] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Plain torch: context rows take their token, generation rows the cumulative-match length.
+        """Plain torch: context rows take their token, generation rows the cumulative-match length, or
+        the forced count.
 
         Context rows' columns past 0 are left 0 (the op leaves them undefined; compare column 0).
+        A forced count's draws read `counter + 1` without writing `counter`.
         """
         num_gens = batch_size - num_contexts
         draft_len = draft_tokens.shape[-1]
@@ -102,6 +123,16 @@ class StrictAccept(OpWrapper):
             accepted[num_contexts:] = gen
             matches = (draft_tokens.to(torch.int32) == gen[:, :draft_len]).to(torch.int32)
             num_accepted[num_contexts:] += torch.cumprod(matches, dim=1).sum(dim=1).to(torch.int32)
+        if force is not None and num_gens:
+            base_total, max_total, frac, pool, counter, counter_stride, slot_stride, pool_size = (
+                force
+            )
+            num_accepted[num_contexts:] = base_total
+            if frac > 0.0 and base_total < max_total:
+                rows = torch.arange(num_gens, device=device, dtype=torch.int64)
+                draws = ((counter + 1) * counter_stride + rows * slot_stride) & (pool_size - 1)
+                extra = (pool[draws] < frac).to(torch.int32)
+                num_accepted[num_contexts:] = (base_total + extra).clamp_(max=max_total)
         return accepted, num_accepted
 
     def is_valid(
@@ -110,6 +141,7 @@ class StrictAccept(OpWrapper):
         draft_tokens: torch.Tensor,
         num_contexts: int,
         batch_size: int,
+        force: Optional[tuple] = None,
     ) -> None:
         # The kernel indexes both inputs from the request counts with masks built from those
         # counts alone: a short input is read past its end instead of raising.
@@ -125,6 +157,18 @@ class StrictAccept(OpWrapper):
         assert draft_tokens.dim() == 2 and draft_tokens.shape[0] >= num_gens, (
             f"draft_tokens must be [>= num_gens ({num_gens}), K]; got {tuple(draft_tokens.shape)}"
         )
+        if force is not None:
+            assert width - 1 <= MAX_DRAFT_LEN, (
+                f"a forced count takes at most {MAX_DRAFT_LEN} draft tokens; got {width - 1}"
+            )
+            base_total, max_total, frac, pool, counter, _, _, pool_size = force
+            assert 1 <= base_total <= max_total == width, (base_total, max_total, width)
+            if frac > 0.0 and base_total < max_total:
+                # The draw masks the pool index with pool_size - 1, and the launch stores the counter.
+                assert pool_size & (pool_size - 1) == 0 and pool.numel() >= pool_size, (
+                    "the force pool must hold a power-of-two number of draws"
+                )
+                assert pool.dtype == torch.float32 and counter.dtype == torch.int64
 
 
 strict_accept = StrictAccept()

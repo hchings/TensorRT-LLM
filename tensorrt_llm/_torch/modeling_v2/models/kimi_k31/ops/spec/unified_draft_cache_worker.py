@@ -44,6 +44,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache
     DraftHistoryUpdate,
     StandaloneDraftHistory,
 )
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.speculative.dflash import (
@@ -130,14 +131,16 @@ class UnifiedDraftCacheWorkerMixin:
             return
         slots, vals = zip(*values.items())
         pinned = prefer_pinned()
+        host_vals = torch.tensor(vals, dtype=target.dtype, pin_memory=pinned)
+        # The forward is the first reader of the slots' values.
+        if step_inputs.index_copy_metadata_(target, slots, host_vals):
+            return
         target.index_copy_(
             0,
             torch.tensor(slots, dtype=torch.long, pin_memory=pinned).to(
                 target.device, non_blocking=True
             ),
-            torch.tensor(vals, dtype=target.dtype, pin_memory=pinned).to(
-                target.device, non_blocking=True
-            ),
+            host_vals.to(target.device, non_blocking=True),
         )
 
     def _alloc_ctx_block_tables(self, num_slots: int, max_blocks: int) -> None:
@@ -501,20 +504,21 @@ class UnifiedDraftCacheWorkerMixin:
     ) -> dict:
         """The engine's fused generation-step preparation; under Helix, its copy over this rank's pages
         (``_prepare_helix_paged_latent_gen_inputs``). With a unified draft cache, what the ``_max_ctx`` cap drops from
-        this step's lengths first moves the slots' position offsets (on the device, before the preparation advances
-        the lengths; the dummy slot's stays)."""
+        this step's lengths moves the slots' position offsets (on the device, from the lengths before the
+        preparation advances them; the dummy slot's stays): ahead of the engine's preparation, and inside the Helix
+        preparation's own launch."""
+        args = (accepted_tokens, num_accepted_tokens, attn_metadata, spec_metadata, draft_model)
+        args += (total_target_tokens, mask_token_id, trained_mask_embedding)
+        shard = self._helix_shard()
+        if shard is not None:
+            return self._prepare_helix_paged_latent_gen_inputs(*args, shard)
         if self._has_unified_draft_cache():
             gens = slice(attn_metadata.num_contexts, attn_metadata.num_seqs)
             slots = self._batch_to_slot_buffer.tensor[gens]
             dropped = self._ctx_len[slots] + num_accepted_tokens[gens] - self._max_ctx
             dropped = torch.where(slots == self._dummy_slot, 0, dropped.clamp_min(0))
             self._ctx_position_offset.index_add_(0, slots, dropped)
-        args = (accepted_tokens, num_accepted_tokens, attn_metadata, spec_metadata, draft_model)
-        args += (total_target_tokens, mask_token_id, trained_mask_embedding)
-        shard = self._helix_shard()
-        if shard is None:
-            return super()._prepare_paged_latent_gen_inputs(*args)
-        return self._prepare_helix_paged_latent_gen_inputs(*args, shard)
+        return super()._prepare_paged_latent_gen_inputs(*args)
 
     def _prepare_helix_paged_latent_gen_inputs(
         self,
@@ -550,6 +554,7 @@ class UnifiedDraftCacheWorkerMixin:
             width,
             shard.cp_size,
             shard.cp_rank,
+            self._ctx_position_offset if self._has_unified_draft_cache() else None,
         )
         attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = width
 
@@ -673,15 +678,15 @@ class UnifiedDraftCacheWorkerMixin:
         if not self._managed_request_ids:
             return restore_rows
         # Each upload owns fresh host storage. PyTorch's pinned allocator defers
-        # recycling it until the asynchronous copy completes.
-        self._managed_snapshot_slots[: len(self._managed_request_ids)].copy_(
+        # recycling it until the asynchronous copy completes. The snapshot after the forward is the first reader.
+        step_inputs.copy_metadata_(
+            self._managed_snapshot_slots[: len(self._managed_request_ids)],
             torch.tensor(
                 [self._req_to_slot[request_id] for request_id in self._managed_request_ids],
                 dtype=torch.long,
                 device="cpu",
                 pin_memory=prefer_pinned(),
             ),
-            non_blocking=True,
         )
         return restore_rows
 
@@ -842,9 +847,10 @@ class UnifiedDraftCacheWorkerMixin:
         table = maybe_pin_memory(table)
         self._ctx_block_tables[:num_seqs].copy_(table, non_blocking=True)
         counts = [self._ctx_kv_manager.get_draft_num_blocks(rid) for rid in request_ids[:num_seqs]]
-        self._ctx_block_counts[:num_seqs].copy_(
+        # The forward is the first reader of the block counts.
+        step_inputs.copy_metadata_(
+            self._ctx_block_counts[:num_seqs],
             torch.tensor(counts, dtype=torch.long, device="cpu", pin_memory=prefer_pinned()),
-            non_blocking=True,
         )
         self._ctx_block_counts_host = counts
         return True

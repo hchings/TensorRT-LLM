@@ -1010,6 +1010,16 @@ _DSPARK_CONTEXT_ROWS = {
         ),
         _TEP_TARGET,
     ),
+    # FP4 index keys: the context server of a Helix generation server that runs them.
+    "tep8-context-fp4-index-keys": (
+        dict(
+            env=_ROWS_CONTEXT,
+            config_kwargs=dict(spec_config=_DSPARK, indexer_k_dtype="fp4"),
+            cache_transceiver_config=_DISAGG,
+            indexer_k_dtype="fp4",
+        ),
+        _TEP_TARGET,
+    ),
     # The arguments' env_overrides ask as the environment does.
     "tep8-context-env-overrides": (
         dict(
@@ -1355,22 +1365,29 @@ def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
     assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
 
 
-# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, a drafter
-# (DFlash2, or standalone DSpark on the family's drafter) and FP8 index keys runs the Helix perf target; the
-# EP-only split, no drafter, FP4 index keys and sm_107 keep the general target.
+# (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split and a drafter
+# (DFlash2, or standalone DSpark on the family's drafter) runs the Helix perf target, over FP8 or FP4 index keys;
+# the EP-only split, no drafter and sm_107 keep the general target, with either index-key dtype.
 _HELIX8_CASES = {
     "moe-tp8-ep1": ((10, 3), (8, 1), _DFLASH2, "fp8", _HELIX8_TARGET),
     "moe-tp4-ep2": ((10, 3), (4, 2), _DFLASH2, "fp8", _HELIX8_TARGET),
     "moe-tp2-ep4": ((10, 3), (2, 4), _DFLASH2, "fp8", _HELIX8_TARGET),
     "moe-ep8": ((10, 3), (1, 8), _DFLASH2, "fp8", _TARGET),
     "no-drafter": ((10, 3), (4, 2), None, "fp8", _TARGET),
-    "fp4-index-keys": ((10, 3), (4, 2), _DFLASH2, "fp4", _TARGET),
+    "fp4-index-keys": ((10, 3), (4, 2), _DFLASH2, "fp4", _HELIX8_TARGET),
+    "fp4-index-keys-moe-ep8": ((10, 3), (1, 8), _DFLASH2, "fp4", _TARGET),
+    "fp4-index-keys-no-drafter": ((10, 3), (4, 2), None, "fp4", _TARGET),
+    "fp4-index-keys-sm107": ((10, 7), (4, 2), _DFLASH2, "fp4", _TARGET),
     "sm107": ((10, 7), (4, 2), _DFLASH2, "fp8", _TARGET),
     "dspark-moe-tp8-ep1": ((10, 3), (8, 1), _DSPARK, "fp8", _HELIX8_TARGET),
     "dspark-moe-tp4-ep2": ((10, 3), (4, 2), _DSPARK, "fp8", _HELIX8_TARGET),
     "dspark-moe-tp2-ep4": ((10, 3), (2, 4), _DSPARK, "fp8", _HELIX8_TARGET),
     "dspark-moe-ep8": ((10, 3), (1, 8), _DSPARK, "fp8", _TARGET),
-    "dspark-fp4-index-keys": ((10, 3), (4, 2), _DSPARK, "fp4", _TARGET),
+    "dspark-fp4-index-keys": ((10, 3), (4, 2), _DSPARK, "fp4", _HELIX8_TARGET),
+    "dspark-fp4-index-keys-moe-tp8-ep1": ((10, 3), (8, 1), _DSPARK, "fp4", _HELIX8_TARGET),
+    "dspark-fp4-index-keys-moe-tp2-ep4": ((10, 3), (2, 4), _DSPARK, "fp4", _HELIX8_TARGET),
+    "dspark-fp4-index-keys-moe-ep8": ((10, 3), (1, 8), _DSPARK, "fp4", _TARGET),
+    "dspark-fp4-index-keys-sm107": ((10, 7), (4, 2), _DSPARK, "fp4", _TARGET),
     "dspark-sm107": ((10, 7), (4, 2), _DSPARK, "fp8", _TARGET),
 }
 

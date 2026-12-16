@@ -4,12 +4,16 @@
 the group wait. The helix8 target and the general targets' Helix path (``helix.py``) call them.
 
 Under helix CP each rank scores only its own pages of every sequence (the paged logits entry writes
-them into ``ws.local_logits``), takes its local Top-``local_k`` (``rubin_topk_decode_cute`` into
-``ws.local_topk``), then:
+them into ``ws.local_logits``), takes its local Top-``local_k`` into ``ws.local_topk``
+(``rubin_topk_decode_cute``; where the deployment opts in, ``indexer_topk_decode_gvr`` on a small
+step with a long request, see ``helix.py``), then:
 
 * ``rubin_dsa_key_shard_pack`` pushes those candidates into every rank's receive slot;
 * ``rubin_dsa_key_shard_merge`` selects each row's global Top-K and writes this rank's share of it
   as local token indices, their counts and, with per-token bounds, the combine mask.
+
+``rubin_dsa_key_shard_push_merge`` is the two as one launch, for a small step that every rank of the
+group takes that way (the caller's rule: ``helix_key_shard_push_first.py``).
 
 The workspace is symmetric memory over the CP group, so ``rubin_dsa_key_shard_ws`` (a builder, not
 an entry) allocates it once, collectively, at the group's first decode step and outside any CUDA
@@ -19,18 +23,21 @@ either) is the group's host-side wait.
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention.rubin_dsa_key_shard import (
     KEY_SHARD_TOKENS_PER_BLOCK,
+    KeyShardPushFirst,
     KeyShardWorkspace,
     key_shard_bytes_needed,
     key_shard_local_k,
     key_shard_merge,
     key_shard_pack,
+    key_shard_push_first_announce,
+    key_shard_push_merge,
     key_shard_workspace,
 )
 
@@ -255,17 +262,218 @@ class RubinDsaKeyShardMerge(OpWrapper):
         assert (mask_out is None) == (row_bounds is None), "mask_out goes with row_bounds"
 
 
+def _pool_indices(
+    local: torch.Tensor,
+    req_idx: torch.Tensor,
+    block_table: torch.Tensor,
+    page_stride: int,
+    layer_base: int,
+) -> torch.Tensor:
+    """The paged-pool indices of the local token indices ``local`` ``[rows, top_k]`` (-1 padded), as
+    ``convert_req_index_to_global`` gives them: page ``local // 64`` of the row's request in
+    ``block_table``, times ``page_stride``, plus ``layer_base + local % 64``; -1 for a padding entry,
+    a page past the table and a page the table does not hold."""
+    tpb = KEY_SHARD_TOKENS_PER_BLOCK
+    local = local.long()
+    table = block_table.long()[req_idx.long()[: local.shape[0]]]
+    page_idx = torch.div(local, tpb, rounding_mode="floor")
+    in_table = (local >= 0) & (page_idx < table.shape[1])
+    page = torch.gather(table, 1, page_idx.clamp(0, table.shape[1] - 1))
+    held = in_table & (page >= 0)
+    return torch.where(held, page * page_stride + layer_base + local % tpb, -1).to(torch.int32)
+
+
+class RubinDsaKeyShardPushMerge(OpWrapper):
+    """``rubin_dsa_key_shard_pack`` followed by ``rubin_dsa_key_shard_merge`` as one launch, for a
+    small step: this rank pushes its candidates first and does its own work while they travel.
+
+    ``local_topk`` int32 ``[rows, ws.local_k]`` and ``row_lens`` int32 ``[rows]`` as the pack takes
+    them (the candidates of a row in any order); ``decode_rows``, ``counts``, ``row_bounds`` and
+    ``mask_out`` as the merge takes them: it writes the merge's values, bit for bit. With ``paged``
+    = ``(req_idx, block_table, page_stride, layer_base)`` it writes the kept entries as paged-pool
+    indices instead, the integers ``convert_req_index_to_global`` gives for these rows (``req_idx``
+    int32 ``[rows]``: each row's request; ``block_table`` int32 ``[requests, pages]``). ``push``:
+    the workspace's push-first part (``key_shard_push_first``); a step has at most ``push.rows``
+    rows. Returns None.
+    """
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="helix8 GEN b1 k5: 6 rows over 8 ranks of long requests, as paged-pool indices",
+            spec=dict(
+                world=8,
+                rows=6,
+                row_lens=(8000, 16000),
+                top_k=2048,
+                paged=True,
+                failing_only=True,
+            ),
+        ),
+        Cell(
+            why="one row: a plain decode step of one request",
+            spec=dict(world=8, rows=1, row_lens=(3000, 6000), top_k=2048, failing_only=True),
+        ),
+        Cell(
+            why="64 rows, the most a step may have, with per-token bounds and the mask",
+            spec=dict(
+                world=2,
+                rows=64,
+                row_lens=(300, 1200),
+                top_k=512,
+                bounds=True,
+                failing_only=True,
+            ),
+        ),
+        Cell(
+            why="short rows and rows without a key, paged, with the mask",
+            spec=dict(
+                world=8,
+                rows=12,
+                row_lens=(0, 200),
+                top_k=2048,
+                bounds=True,
+                paged=True,
+                failing_only=True,
+            ),
+        ),
+        Cell(
+            why="ties: integer scores, so the global index decides; every rank's logits are read",
+            spec=dict(
+                world=4, rows=8, row_lens=(800, 1600), top_k=2048, ties=True, failing_only=True
+            ),
+        ),
+        Cell(
+            why="failing_only: one rank holds more than 512 of the Top-K; its winners are paged",
+            spec=dict(
+                world=4,
+                rows=8,
+                row_lens=(3000, 6000),
+                top_k=2048,
+                skew=True,
+                paged=True,
+                failing_only=True,
+            ),
+        ),
+        Cell(
+            why="failing_only at 8 ranks: two ranks' logits are read, the others' candidates",
+            spec=dict(
+                world=8,
+                rows=16,
+                row_lens=(3000, 6000),
+                top_k=2048,
+                skew=2,
+                bounds=True,
+                failing_only=True,
+            ),
+        ),
+        Cell(
+            why="the exact fallback from every rank's logits (no failing_only)",
+            spec=dict(world=4, rows=8, row_lens=(3000, 6000), top_k=2048, skew=True, bounds=True),
+        ),
+    )
+    note = """
+    Collective: every rank of the group makes the call for the step, and each rank's kernel waits
+    for every rank's push, so the step's programs must be resident at once on every rank (at most
+    ``KEY_SHARD_PUSH_FIRST_MAX_ROWS`` rows). A row is published by a checksum of what was pushed,
+    not by the pack's flag, so a step is either this entry on every rank or the pack and the merge
+    on every rank; both run over one workspace and one epoch. Multi-rank: certified by the
+    multi-rank test, which runs every rank of a group on one GPU (one stream per rank) over plain
+    local buffers and on 4 GPUs over MNNVL.
+    """
+
+    def __call__(
+        self,
+        local_topk: torch.Tensor,
+        row_lens: torch.Tensor,
+        decode_rows: torch.Tensor,
+        counts: Optional[torch.Tensor],
+        row_bounds: Optional[torch.Tensor],
+        mask_out: Optional[torch.Tensor],
+        ws: KeyShardWorkspace,
+        push: KeyShardPushFirst,
+        paged: Optional[tuple] = None,
+        failing_only: bool = False,
+    ) -> None:
+        key_shard_push_merge(
+            ws,
+            push,
+            local_topk,
+            row_lens,
+            decode_rows,
+            counts,
+            row_bounds,
+            mask_out,
+            paged,
+            failing_only,
+        )
+
+    def reference(
+        self,
+        local_logits_by_rank: Sequence[torch.Tensor],
+        row_lens_by_rank: Sequence[torch.Tensor],
+        rank: int,
+        top_k: int,
+        row_bounds: Optional[torch.Tensor],
+        paged: Optional[tuple] = None,
+    ):
+        """The group's inputs in rank order (the collective exception): ``(decode_rows, counts,
+        mask)`` of rank ``rank``, the merge entry's reference, with the kept entries as paged-pool
+        indices where ``paged`` (this rank's) is given."""
+        decode_rows, counts, mask = rubin_dsa_key_shard_merge.reference(
+            local_logits_by_rank, row_lens_by_rank, rank, top_k, row_bounds
+        )
+        if paged is not None:
+            decode_rows = _pool_indices(decode_rows, *paged)
+        return decode_rows, counts, mask
+
+    def is_valid(
+        self,
+        local_topk: torch.Tensor,
+        row_lens: torch.Tensor,
+        decode_rows: torch.Tensor,
+        counts: Optional[torch.Tensor],
+        row_bounds: Optional[torch.Tensor],
+        mask_out: Optional[torch.Tensor],
+        ws: Any,
+        push: Any,
+        paged: Optional[tuple] = None,
+        failing_only: bool = False,
+    ) -> None:
+        rows = decode_rows.shape[0]
+        # Rows past the check area land in another row's check words; the kernel does not look.
+        assert rows <= push.rows, "more rows than the push-first form serves"
+        assert rows <= ws.rows_max and decode_rows.shape[1] == ws.top_k
+        assert local_topk.shape == (rows, ws.local_k) and local_topk.is_contiguous()
+        assert row_lens.dtype == torch.int32 and int(row_lens.max()) <= ws.local_width
+        # The mask needs the bounds, and a mask without them would be left unwritten.
+        assert (mask_out is None) == (row_bounds is None), "mask_out goes with row_bounds"
+        if paged is not None:
+            req_idx, block_table = paged[:2]
+            assert req_idx.dtype == torch.int32 and block_table.dtype == torch.int32
+            assert int(req_idx[:rows].max()) < block_table.shape[0]
+
+
 rubin_dsa_key_shard_pack = RubinDsaKeyShardPack()
 rubin_dsa_key_shard_merge = RubinDsaKeyShardMerge()
+rubin_dsa_key_shard_push_merge = RubinDsaKeyShardPushMerge()
 
 
 def rubin_dsa_key_shard_ws(
-    mapping: Any, rows_max: int, top_k: int, local_width: int
+    mapping: Any,
+    rows_max: int,
+    top_k: int,
+    local_width: int,
+    push_first: Optional[Tuple[int, bool]] = None,
 ) -> KeyShardWorkspace:
     """The merge workspace over ``mapping``'s TP group (under helix the repurposed mapping, whose
     TP group is the CP group). Collective: every rank of the group calls it at the same point,
     once, outside CUDA graph capture. Fabric handles across nodes, POSIX FD handles on one node, as
-    the mapping says."""
+    the mapping says.
+
+    ``push_first`` = ``(rows, ready)``: this rank's start-up word of the push-first form
+    (``key_shard_push_first_announce``), written into its buffer ahead of the group's barrier, so
+    every rank reads every rank's word once the builder returns (``key_shard_push_first_announced``).
+    The allocation is the same with and without it."""
     from tensorrt_llm._torch.distributed.ops import (
         _get_mnnvl_workspace_comm,
         _make_mnnvl_mcast_buffer,
@@ -279,6 +487,10 @@ def rubin_dsa_key_shard_ws(
     handle = _make_mnnvl_mcast_buffer(comm, size, mapping, mapping.is_multi_node())
     buffers = [handle.get_uc_buffer(r, (size,), torch.uint8, 0) for r in range(mapping.tp_size)]
     buffers[mapping.tp_rank].zero_()
+    if push_first is not None:
+        key_shard_push_first_announce(
+            buffers, mapping.tp_rank, *push_first, rows_max, top_k, local_k, local_width
+        )
     torch.cuda.synchronize()
     # Every rank has zeroed its flags before any peer publishes into the slots.
     if not _mnnvl_workspace_all_succeeded(comm, True):

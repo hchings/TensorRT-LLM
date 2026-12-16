@@ -7,7 +7,8 @@ Every rank creates the group's workspace (collective), regenerates every rank's 
 seed and runs whole steps of exchanges back to back through the entry, with no synchronization between them: eagerly,
 and captured in a CUDA graph and replayed on refilled inputs between eager steps. Its values must be the entry's
 reference over all four ranks up to the order of the FP32 sums, the gated output bit for bit the output gate op on
-the ungated one, and its receive buffer re-armed.
+the ungated one, and its receive buffer re-armed. A second case asks for a higher row limit and runs steps of more
+row tiles. Every rank also learns the row limits the group's ranks hold, the same and different ones.
 
 MPI-spawning: under srun the pool hangs, so run it under ``mpirun -n 1`` without the Slurm/PMIx environment.
 """
@@ -33,8 +34,9 @@ WORLD = 4
 HEADS, PADDED, LATENT, VALUE = 32, 64, 512, 128
 LAYERS = 5  # an odd count: the step boundary repeats no slot either
 STEPS = 3
-#: The rows up to which the group's workspace is asked to serve a step.
+#: The rows up to which the group's workspace is asked to serve a step, and a higher limit a target can ask for.
 ROW_LIMIT = 24
+HIGH_ROW_LIMIT = 96
 
 pytestmark = on_ranks(WORLD, 103, cutedsl=True)
 
@@ -61,7 +63,38 @@ def _inputs(rows: int, seed: int):
     return partials, stats, noop, v_full.bfloat16(), gates.bfloat16()
 
 
-def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dict:
+def _mapping(rank: int):
+    """The Helix mapping of one rank's model: its layers share it, and with it what the model holds of its group."""
+    from tensorrt_llm.mapping import Mapping
+
+    return Mapping(
+        world_size=WORLD,
+        rank=rank,
+        cp_size=WORLD,
+        tp_size=1,
+        cp_config={"cp_type": "HELIX", "use_nccl_for_alltoall": False},
+        gpus_per_node=WORLD,
+    )
+
+
+def _rank_limits(base: int) -> dict:
+    """One rank's view of a group whose ranks hold different row limits (every other rank 8 rows more); runs inside
+    an MPI pool worker."""
+    import tensorrt_llm
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_value import (
+        helix_value_group_rows,
+    )
+
+    rank = tensorrt_llm.mpi_rank()
+    mapping = _mapping(rank)
+    mine = base + 8 * (rank % 2)
+    held = helix_value_group_rows(mapping, HEADS, mine)
+    # The model's other layers: what the first one gathered.
+    again = helix_value_group_rows(mapping, HEADS, mine)
+    return dict(rank=rank, mine=mine, held=held, again=again)
+
+
+def _rank_exchange(row_limit: int, row_counts: tuple, dedicated_pushers: bool, seed: int) -> dict:
     """One rank's half of the case; runs inside an MPI pool worker. Every check comes after the rank's launches of
     a round, so a failed check leaves no peer waiting for this rank's rows."""
     from mpi4py import MPI
@@ -73,29 +106,26 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
     )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_value import (
         helix_value_exchange,
+        helix_value_group_rows,
         helix_value_rows,
         helix_value_workspace,
     )
-    from tensorrt_llm.mapping import Mapping
 
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     owned = HEADS // WORLD
     mine = slice(rank * owned, (rank + 1) * owned)
     # A model's layers share its Helix mapping, and with it the group's workspace.
-    mapping = Mapping(
-        world_size=WORLD,
-        rank=rank,
-        cp_size=WORLD,
-        tp_size=1,
-        cp_config={"cp_type": "HELIX", "use_nccl_for_alltoall": False},
-        gpus_per_node=WORLD,
-    )
+    mapping = _mapping(rank)
     problems = []
-    limit = helix_value_rows(mapping, HEADS, ROW_LIMIT)
+    limit = helix_value_rows(mapping, HEADS, row_limit)
+    # What the group's ranks hold, as a target asks before its first exchange: every rank calls, whatever it holds.
+    held = helix_value_group_rows(mapping, HEADS, limit)
     workspace = helix_value_workspace(mapping, HEADS, limit, dedicated_pushers)
-    if limit != ROW_LIMIT or workspace is None:
+    if limit != row_limit or workspace is None:
         return dict(rank=rank, problems=[f"no workspace (row limit {limit})"])
+    if held != (row_limit,) * WORLD:
+        problems.append(f"the group's row limits: {held}")
     if helix_value_workspace(mapping, HEADS, limit, dedicated_pushers) is not workspace:
         problems.append("a second workspace for the same model")
     if workspace.dedicated_pushers is not dedicated_pushers:
@@ -193,9 +223,37 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
 @pytest.mark.gpu4
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
 @pytest.mark.parametrize("dedicated_pushers", [False, True], ids=["default_roles", "dedicated"])
-def test_exchange_on_real_peers(mpi_pool_executor, dedicated_pushers):
-    # A decode step's rows at one request, one 16-row tile exactly, and a second tile.
+@pytest.mark.parametrize(
+    "row_limit, row_counts",
+    [
+        # A decode step's rows at one request, one 16-row tile exactly, and a second tile.
+        (ROW_LIMIT, (6, 16, 17)),
+        # A higher row limit: the first row count above the other limit, and six whole row tiles.
+        (HIGH_ROW_LIMIT, (25, 96)),
+    ],
+    ids=["limit_24", "limit_96"],
+)
+def test_exchange_on_real_peers(mpi_pool_executor, dedicated_pushers, row_limit, row_counts):
     results = run_per_rank(
-        mpi_pool_executor, _rank_exchange, (6, 16, 17), dedicated_pushers, 20, world=WORLD
+        mpi_pool_executor,
+        _rank_exchange,
+        row_limit,
+        row_counts,
+        dedicated_pushers,
+        20,
+        world=WORLD,
     )
     assert not any(r["problems"] for r in results), results
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+def test_every_rank_learns_the_row_limits_the_group_holds(mpi_pool_executor):
+    """``helix_value_group_rows`` on real peers that hold different row limits: every rank gets every rank's limit,
+    in rank order, so each of them can refuse the group."""
+    results = run_per_rank(mpi_pool_executor, _rank_limits, ROW_LIMIT, world=WORLD)
+    expect = tuple(ROW_LIMIT + 8 * (rank % 2) for rank in range(WORLD))
+    assert len(results) == WORLD
+    for result in results:
+        assert result["mine"] == expect[result["rank"]], results
+        assert result["held"] == result["again"] == expect, results

@@ -3701,6 +3701,26 @@ def run_mxfp8_lowm_gemm(
     return out
 
 
+def compile_mxfp8_lowm_gemm(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    tactic: Optional[Union[Mxfp8LowMTactic, Mxfp8MidMTactic]] = None,
+    use_pdl: Optional[bool] = None,
+) -> None:
+    """Compile, without launching them, the kernels :func:`run_mxfp8_lowm_gemm` launches for ``m`` rows of an
+    ``[n, k]`` weight (with the call's ``tactic``, where it passes one), so that the call itself compiles nothing."""
+    if tactic is None:
+        tactic = select_lowm_tactic(m, n, k)
+    pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
+    if isinstance(tactic, Mxfp8MidMTactic):
+        _compiled_mid_quant(k, _sf_blocks(tactic.mma_n) * tactic.m_tiles, pdl)
+        _compiled_mid_kernel(n, k, tactic, pdl, False)
+    else:
+        _compiled_low_kernel(n, k, tactic, pdl, False)
+
+
 def run_mxfp8_lowm_prequantized(
     xq: torch.Tensor,
     xs_r128: torch.Tensor,
@@ -3840,6 +3860,25 @@ def run_mxfp8_lowm_ar_push(
     )
 
 
+def compile_mxfp8_lowm_ar_push(
+    m: int, n: int, k: int, world: int, one_shot: bool, *, use_pdl: Optional[bool] = None
+) -> bool:
+    """Compile, without launching them, the kernels :func:`run_mxfp8_lowm_ar_push` launches for ``m`` rows of an
+    ``[n, k]`` weight over ``world`` ranks on the ``one_shot`` or the two-shot transport, so that the call itself
+    compiles nothing. Returns False where no push tactic serves the shape."""
+    tactic = select_ar_push_tactic(m, n, k)
+    if tactic is None:
+        return False
+    mode = AR_PUSH_ONE_SHOT if one_shot else AR_PUSH_TWO_SHOT
+    pdl = get_env_enable_pdl() if use_pdl is None else use_pdl
+    if isinstance(tactic, Mxfp8MidMTactic):
+        _compiled_mid_quant(k, _sf_blocks(tactic.mma_n), pdl)
+        _compiled_mid_ar_push_kernel(n, k, tactic, pdl, mode, world)
+    else:
+        _compiled_low_ar_push_kernel(n, k, tactic, pdl, mode, world)
+    return True
+
+
 __all__ = [
     "AR_PUSH_MAX_M",
     "AR_PUSH_ONE_SHOT",
@@ -3859,6 +3898,8 @@ __all__ = [
     "can_mxfp8_ar_push",
     "can_run_mxfp8_lowm",
     "can_run_mxfp8_preq",
+    "compile_mxfp8_lowm_ar_push",
+    "compile_mxfp8_lowm_gemm",
     "max_a_stages",
     "max_mid_a_stages",
     "mid_mma_n_for",

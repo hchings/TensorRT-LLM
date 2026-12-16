@@ -34,6 +34,7 @@ from typing import Callable, List, Sequence, Tuple
 
 import torch
 
+from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._utils import async_tensor_h2d
 
 # Temperature floor of the walk: softmax(S / max(T, 1e-5)).
@@ -377,6 +378,8 @@ def dflash2_invalidate_arrived_rows(worker, spec_metadata, attn_metadata) -> Non
     )
     store = getattr(worker, "_dflash2_proposals", None)
     if rows and store is not None:
+        # The gather below reads the step's slot ids on the device.
+        step_inputs.flush_metadata()
         slot_ids = spec_metadata.batch_slot_ids
         store.invalidate(
             slot_ids.index_select(0, async_tensor_h2d(rows, torch.long, slot_ids.device))
