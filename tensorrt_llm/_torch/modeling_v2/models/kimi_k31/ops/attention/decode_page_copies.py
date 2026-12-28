@@ -123,7 +123,14 @@ HELIX_DECODE_COPIES = CopyPlan(
     | _HELIX_DSA_SITES
     | frozenset(HelixRowCopy)
     | frozenset(DraftCacheCopy),
-    changed_span=frozenset({CopySite.DSA_BLOCK_TABLE, CopySite.DSA_INDEXER_BLOCK_OFFSETS}),
+    changed_span=frozenset(
+        {
+            CopySite.DSA_BLOCK_TABLE,
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            CopySite.DSA_BLOCK_TABLE_EXPANDED,
+            DraftCacheCopy.BLOCK_TABLES,
+        }
+    ),
     parallel_scatter=True,
     final_flush=InGraph(early_copy=True, prologue_op=scatter_decode_window),
 )
